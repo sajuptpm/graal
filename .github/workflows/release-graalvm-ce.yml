@@ -1,0 +1,217 @@
+#
+# Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+# DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+#
+# The Universal Permissive License (UPL), Version 1.0
+#
+# Subject to the condition set forth below, permission is hereby granted to any
+# person obtaining a copy of this software, associated documentation and/or
+# data (collectively the "Software"), free of charge and under any and all patent
+# rights owned or freely licensable by each licensor hereunder covering either
+# (i) the unmodified Software as contributed or provided by such licensor, or
+# (ii) the Larger Works (as defined below), to deal in both
+#
+# (a) the Software, and
+#
+# (b) any piece of software and/or hardware listed in the lrgrwrks.txt file if
+# one is included with the Software each a "Larger Work" to which the Software
+# is contributed by such licensors),
+#
+# without restriction, including without limitation the rights to copy, create
+# derivative works of, display, perform, and distribute the Software and make,
+# use, sell, offer for sale, import, export, have made, and have sold the
+# Software and the Larger Work(s), and to sublicense the foregoing rights on
+# either these or other terms.
+#
+# This license is subject to the following condition:
+#
+# The above copyright notice and either this complete permission notice or at a
+# minimum a reference to the UPL must be included in all copies or substantial
+# portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+
+name: Release GraalVM CE
+
+on:
+  workflow_dispatch:
+    inputs:
+      release-tag:
+        description: 'GitHub release tag to create (e.g. graal-25.6.5.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark GitHub release as prerelease'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build GraalVM CE (${{ matrix.os-name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os-name: linux-amd64
+            runner: ubuntu-22.04
+            mx-env: ce
+            python-version: '3.8'
+            archive-ext: tar.gz
+          - os-name: linux-aarch64
+            runner: ubuntu-24.04-arm
+            mx-env: ce-aarch64
+            python-version: '3.11'
+            archive-ext: tar.gz
+          - os-name: darwin-aarch64
+            runner: macos-14
+            mx-env: ce-darwin-aarch64
+            python-version: '3.11'
+            archive-ext: tar.gz
+          - os-name: windows-amd64
+            runner: windows-2022
+            mx-env: ce-win
+            python-version: '3.8'
+            archive-ext: zip
+
+    env:
+      JAVA_HOME: ${{ github.workspace }}/labsjdk
+      MX_GIT_CACHE: refcache
+      MX_PATH: ${{ github.workspace }}/mx
+      LANG: en_US.UTF-8
+
+    steps:
+      - name: Checkout oracle/graal
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Determine mx version
+        shell: bash
+        run: echo "MX_VERSION=$(jq -r '.mx_version' common.json)" >> "${GITHUB_ENV}"
+
+      - name: Checkout graalvm/mx
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          repository: graalvm/mx
+          ref: ${{ env.MX_VERSION }}
+          path: ${{ env.MX_PATH }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6.2.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Fetch LabsJDK CE
+        shell: bash
+        run: |
+          mkdir -p jdk-dl
+          "${MX_PATH}/mx" --java-home= fetch-jdk --jdk-id labsjdk-ce-latest --to jdk-dl --alias "${JAVA_HOME}"
+
+      - name: Build GraalVM CE (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cd vm
+          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-show
+          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" build --targets=GRAALVM
+
+          GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-home)
+          echo "= 'java --version' ============"
+          "${GRAALVM_HOME}/bin/java" --version
+          echo "==============================="
+          if [ -f "${GRAALVM_HOME}/bin/native-image" ]; then
+            echo "= 'native-image --version' ===="
+            "${GRAALVM_HOME}/bin/native-image" --version
+            echo "==============================="
+          fi
+
+          DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-dist-name)
+          DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" paths "${DIST_NAME}")
+          cp "${DIST_PATH}" "${{ github.workspace }}/graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}"
+
+      - name: Build GraalVM CE (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          MX_PYTHON: python
+          PYTHONIOENCODING: utf-8
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          set "JAVA_HOME=%JAVA_HOME:/=\%"
+          set "MX_PATH=%MX_PATH:/=\%"
+          cd vm
+          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-show || exit /b 1
+          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" build --targets=GRAALVM || exit /b 1
+
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-home > graalvm_home.txt || exit /b 1
+          set /p GRAALVM_HOME=<graalvm_home.txt
+          set "GRAALVM_HOME=%GRAALVM_HOME:/=\%"
+          "%GRAALVM_HOME%\bin\java.exe" --version || exit /b 1
+          if exist "%GRAALVM_HOME%\bin\native-image.exe" (
+            "%GRAALVM_HOME%\bin\native-image.exe" --version || exit /b 1
+          ) else if exist "%GRAALVM_HOME%\bin\native-image.cmd" (
+            call "%GRAALVM_HOME%\bin\native-image.cmd" --version || exit /b 1
+          )
+
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-dist-name > dist_name.txt || exit /b 1
+          set /p DIST_NAME=<dist_name.txt
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" paths "%DIST_NAME%" > dist_path.txt || exit /b 1
+          set /p DIST_PATH=<dist_path.txt
+          copy /Y "%DIST_PATH:/=\%" "${{ github.workspace }}\graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}" || exit /b 1
+
+      - name: Upload GraalVM CE archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: graalvm-community-${{ matrix.os-name }}
+          path: graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd dist
+          for file in *; do
+            sha256sum "${file}" > "${file}.sha256"
+          done
+          ls -la
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_ARGS=()
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+          gh release create "${{ inputs.release-tag }}" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "GraalVM Community ${{ inputs.release-tag }}" \
+            --generate-notes \
+            "${RELEASE_ARGS[@]}"
