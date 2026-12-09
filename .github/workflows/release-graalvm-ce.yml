@@ -52,45 +52,52 @@ on:
         required: false
         default: true
         type: boolean
+      include-macos:
+        description: 'Include darwin-aarch64 (macOS arm64) build (may fail if hosted macOS runners are at capacity)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - id: set-matrix
+        shell: bash
+        run: |
+          MATRIX=$(jq -c -n --argjson include_macos "${{ inputs.include-macos }}" '
+            [
+              { "os-name": "linux-amd64", "runner": "ubuntu-22.04", "mx-env": "ce", "python-version": "3.8", "archive-ext": "tar.gz" },
+              { "os-name": "linux-aarch64", "runner": "ubuntu-24.04-arm", "mx-env": "ce-aarch64", "python-version": "3.11", "archive-ext": "tar.gz" },
+              { "os-name": "windows-amd64", "runner": "windows-2022", "mx-env": "ce-win", "python-version": "3.8", "archive-ext": "zip" }
+            ] + (if $include_macos then [
+              { "os-name": "darwin-aarch64", "runner": "macos-latest", "mx-env": "ce-darwin-aarch64", "python-version": "3.11", "archive-ext": "tar.gz" }
+            ] else [] end)
+          ')
+          echo "matrix={\"include\":${MATRIX}}" >> "${GITHUB_OUTPUT}"
+
   build:
     name: Build GraalVM CE (${{ matrix.os-name }})
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os-name: linux-amd64
-            runner: ubuntu-22.04
-            mx-env: ce
-            python-version: '3.8'
-            archive-ext: tar.gz
-          - os-name: linux-aarch64
-            runner: ubuntu-24.04-arm
-            mx-env: ce-aarch64
-            python-version: '3.11'
-            archive-ext: tar.gz
-          - os-name: darwin-aarch64
-            runner: macos-14
-            mx-env: ce-darwin-aarch64
-            python-version: '3.11'
-            archive-ext: tar.gz
-          - os-name: windows-amd64
-            runner: windows-2022
-            mx-env: ce-win
-            python-version: '3.8'
-            archive-ext: zip
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     env:
       JAVA_HOME: ${{ github.workspace }}/labsjdk
       MX_GIT_CACHE: refcache
       MX_PATH: ${{ github.workspace }}/mx
       LANG: en_US.UTF-8
+      PYTHONIOENCODING: utf-8
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
 
     steps:
       - name: Checkout oracle/graal
@@ -147,7 +154,6 @@ jobs:
         shell: cmd
         env:
           MX_PYTHON: python
-          PYTHONIOENCODING: utf-8
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           set "JAVA_HOME=%JAVA_HOME:/=\%"
@@ -181,6 +187,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -191,9 +198,15 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums
+      - name: Verify artifacts and generate SHA-256 checksums
         shell: bash
         run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No build artifacts found in dist/" >&2
+            exit 1
+          fi
           cd dist
           for file in *; do
             sha256sum "${file}" > "${file}.sha256"
@@ -209,9 +222,15 @@ jobs:
           if [ "${{ inputs.prerelease }}" = "true" ]; then
             RELEASE_ARGS+=(--prerelease)
           fi
-          gh release create "${{ inputs.release-tag }}" dist/* \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "GraalVM Community ${{ inputs.release-tag }}" \
-            --generate-notes \
-            "${RELEASE_ARGS[@]}"
+          if gh release view "${{ inputs.release-tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ inputs.release-tag }}" dist/* \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "${{ inputs.release-tag }}" dist/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "GraalVM Community ${{ inputs.release-tag }}" \
+              --generate-notes \
+              "${RELEASE_ARGS[@]}"
+          fi
