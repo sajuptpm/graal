@@ -44,13 +44,13 @@ on:
   workflow_dispatch:
     inputs:
       release-tag:
-        description: 'GitHub release tag to create (e.g. graal-25.6.5.1)'
+        description: 'GitHub release tag to create (e.g. graal-25.6.5.1-ce)'
         required: true
         type: string
       prerelease:
-        description: 'Mark GitHub release as prerelease'
+        description: 'Mark GitHub release as prerelease (uncheck for Latest badge)'
         required: false
-        default: true
+        default: false
         type: boolean
       include-macos:
         description: 'Include darwin-aarch64 (macOS arm64) build (may fail if hosted macOS runners are at capacity)'
@@ -63,24 +63,129 @@ permissions:
 
 jobs:
   prepare:
-    name: Prepare build matrix
+    name: Prepare release metadata and matrix
     runs-on: ubuntu-22.04
     outputs:
-      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      graal-version: ${{ steps.meta.outputs.graal-version }}
+      graal-docs-version: ${{ steps.meta.outputs.graal-docs-version }}
+      short-tag: ${{ steps.meta.outputs.short-tag }}
+      jdk-version: ${{ steps.meta.outputs.jdk-version }}
+      jdk-major: ${{ steps.meta.outputs.jdk-major }}
+      release-title: ${{ steps.meta.outputs.release-title }}
+      asset-prefix: ${{ steps.meta.outputs.asset-prefix }}
+      image-repo: ${{ steps.meta.outputs.image-repo }}
+      image-tag: ${{ steps.meta.outputs.image-tag }}
     steps:
-      - id: set-matrix
+      - name: Checkout repository metadata
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            common.json
+            sdk/mx.sdk/suite.py
+          sparse-checkout-cone-mode: false
+
+      - name: Compute versions and build matrix
+        id: meta
         shell: bash
         run: |
-          MATRIX=$(jq -c -n --argjson include_macos "${{ inputs.include-macos }}" '
-            [
-              { "os-name": "linux-amd64", "runner": "ubuntu-22.04", "mx-env": "ce", "python-version": "3.8", "archive-ext": "tar.gz" },
-              { "os-name": "linux-aarch64", "runner": "ubuntu-24.04-arm", "mx-env": "ce-aarch64", "python-version": "3.11", "archive-ext": "tar.gz" },
-              { "os-name": "windows-amd64", "runner": "windows-2022", "mx-env": "ce-win", "python-version": "3.8", "archive-ext": "zip" }
-            ] + (if $include_macos then [
-              { "os-name": "darwin-aarch64", "runner": "macos-latest", "mx-env": "ce-darwin-aarch64", "python-version": "3.11", "archive-ext": "tar.gz" }
-            ] else [] end)
-          ')
-          echo "matrix={\"include\":${MATRIX}}" >> "${GITHUB_OUTPUT}"
+          python3 - <<'EOF'
+          import json
+          import os
+          import re
+
+          with open("sdk/mx.sdk/suite.py", encoding="utf-8") as f:
+              suite_text = f.read()
+          m = re.search(r'"version"\s*:\s*"([^"]+)"', suite_text)
+          if not m:
+              raise RuntimeError("Could not parse Graal version from sdk/mx.sdk/suite.py")
+          graal_version = m.group(1)
+
+          parts = graal_version.split(".")
+          graal_major = parts[0]
+          graal_minor = parts[1] if len(parts) > 1 else "0"
+          graal_docs_version = f"{graal_major}.{graal_minor}"
+          short_tag = f"{graal_major}i{graal_minor}" if graal_minor != "0" else graal_major
+
+          with open("common.json", encoding="utf-8") as f:
+              common_data = json.load(f)
+          labsjdk_raw = common_data["jdks"]["labsjdk-ce-latest"]["version"]
+          jdk_match = re.match(r"^(?:ce|ee)-([^+]+)", labsjdk_raw)
+          if not jdk_match:
+              raise RuntimeError(f"Could not parse JDK version from {labsjdk_raw}")
+          jdk_version = jdk_match.group(1)
+          jdk_major = jdk_version.split(".")[0]
+
+          if graal_minor != "0":
+              release_title = (
+                  f"GraalVM Community {graal_major} Innovation {graal_minor} "
+                  f"(graal {graal_version}, jdk {jdk_version})"
+              )
+          else:
+              release_title = f"GraalVM Community {graal_major} (graal {graal_version}, jdk {jdk_version})"
+
+          asset_prefix = f"graalvm-community-jdk-{short_tag}-{jdk_version}"
+          owner_lower = os.environ["REPO_OWNER"].lower()
+          image_repo = f"ghcr.io/{owner_lower}/jdk-community"
+          image_tag = f"{short_tag}-{jdk_version}"
+
+          matrix_list = [
+              {
+                  "os-name": "linux-amd64",
+                  "platform-tag": "linux-x64",
+                  "runner": "ubuntu-22.04",
+                  "mx-env": "ce",
+                  "python-version": "3.8",
+                  "archive-ext": "tar.gz",
+              },
+              {
+                  "os-name": "linux-aarch64",
+                  "platform-tag": "linux-aarch64",
+                  "runner": "ubuntu-24.04-arm",
+                  "mx-env": "ce-aarch64",
+                  "python-version": "3.11",
+                  "archive-ext": "tar.gz",
+              },
+              {
+                  "os-name": "windows-amd64",
+                  "platform-tag": "windows-x64",
+                  "runner": "windows-2022",
+                  "mx-env": "ce-win",
+                  "python-version": "3.8",
+                  "archive-ext": "zip",
+              },
+          ]
+          if os.environ.get("INCLUDE_MACOS") == "true":
+              matrix_list.append(
+                  {
+                      "os-name": "darwin-aarch64",
+                      "platform-tag": "macos-aarch64",
+                      "runner": "macos-latest",
+                      "mx-env": "ce-darwin-aarch64",
+                      "python-version": "3.11",
+                      "archive-ext": "tar.gz",
+                  }
+              )
+
+          outputs = {
+              "matrix": json.dumps({"include": matrix_list}),
+              "graal-version": graal_version,
+              "graal-docs-version": graal_docs_version,
+              "short-tag": short_tag,
+              "jdk-version": jdk_version,
+              "jdk-major": jdk_major,
+              "release-title": release_title,
+              "asset-prefix": asset_prefix,
+              "image-repo": image_repo,
+              "image-tag": image_tag,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              for key, val in outputs.items():
+                  out.write(f"{key}={val}\n")
+          EOF
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          INCLUDE_MACOS: ${{ inputs.include-macos }}
 
   build:
     name: Build GraalVM CE (${{ matrix.os-name }})
@@ -147,7 +252,8 @@ jobs:
 
           DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-dist-name)
           DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" paths "${DIST_NAME}")
-          cp "${DIST_PATH}" "${{ github.workspace }}/graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}"
+          ASSET_FILE="${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
+          cp "${DIST_PATH}" "${{ github.workspace }}/${ASSET_FILE}"
 
       - name: Build GraalVM CE (Windows)
         if: runner.os == 'Windows'
@@ -176,18 +282,115 @@ jobs:
           set /p DIST_NAME=<dist_name.txt
           call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" paths "%DIST_NAME%" > dist_path.txt || exit /b 1
           set /p DIST_PATH=<dist_path.txt
-          copy /Y "%DIST_PATH:/=\%" "${{ github.workspace }}\graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}" || exit /b 1
+          set "ASSET_FILE=${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
+          copy /Y "%DIST_PATH:/=\%" "${{ github.workspace }}\%ASSET_FILE%" || exit /b 1
 
       - name: Upload GraalVM CE archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
         with:
           name: graalvm-community-${{ matrix.os-name }}
-          path: graalvm-community-${{ inputs.release-tag }}-${{ matrix.os-name }}.${{ matrix.archive-ext }}
+          path: ${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}
+
+  container:
+    name: Build and push GHCR container image
+    needs: [prepare, build]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image-pushed: ${{ steps.prep.outputs.has-platforms }}
+    steps:
+      - name: Download Linux build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          pattern: graalvm-community-linux-*
+          path: docker-ctx
+          merge-multiple: true
+
+      - name: Prepare multi-arch Dockerfile and tags
+        id: prep
+        shell: bash
+        run: |
+          mkdir -p docker-ctx
+          PLATFORMS=()
+          X64_TAR="docker-ctx/${{ needs.prepare.outputs.asset-prefix }}_linux-x64_bin.tar.gz"
+          ARM64_TAR="docker-ctx/${{ needs.prepare.outputs.asset-prefix }}_linux-aarch64_bin.tar.gz"
+
+          if [ -f "${X64_TAR}" ]; then
+            mv "${X64_TAR}" docker-ctx/graalvm-amd64.tar.gz
+            PLATFORMS+=(linux/amd64)
+          fi
+          if [ -f "${ARM64_TAR}" ]; then
+            mv "${ARM64_TAR}" docker-ctx/graalvm-arm64.tar.gz
+            PLATFORMS+=(linux/arm64)
+          fi
+
+          if [ ${#PLATFORMS[@]} -eq 0 ]; then
+            echo "No Linux archives found; skipping GHCR container push."
+            echo "has-platforms=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          PLATFORMS_CSV=$(IFS=,; echo "${PLATFORMS[*]}")
+          echo "has-platforms=true" >> "${GITHUB_OUTPUT}"
+          echo "platforms=${PLATFORMS_CSV}" >> "${GITHUB_OUTPUT}"
+
+          TAGS="${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.image-tag }},${{ needs.prepare.outputs.image-repo }}:${{ needs.prepare.outputs.short-tag }}"
+          if [ "${{ inputs.prerelease }}" != "true" ]; then
+            TAGS="${TAGS},${{ needs.prepare.outputs.image-repo }}:latest"
+          fi
+          echo "tags=${TAGS}" >> "${GITHUB_OUTPUT}"
+
+          cat <<'EOF' > docker-ctx/Dockerfile
+          FROM oraclelinux:9-slim
+          ARG TARGETARCH
+          ENV JAVA_HOME=/usr/lib/jvm/graalvm \
+              LANG=en_US.UTF-8
+          ENV PATH="${JAVA_HOME}/bin:${PATH}"
+          COPY graalvm-${TARGETARCH}.tar.gz /tmp/graalvm.tar.gz
+          RUN microdnf install -y tar gzip findutils freetype fontconfig zlib && \
+              microdnf clean all && \
+              mkdir -p "${JAVA_HOME}" && \
+              tar -xzf /tmp/graalvm.tar.gz --strip-components=1 -C "${JAVA_HOME}" && \
+              rm -f /tmp/graalvm.tar.gz
+          EOF
+
+      - name: Set up QEMU
+        if: steps.prep.outputs.has-platforms == 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1  # v4.4.0
+
+      - name: Set up Docker Buildx
+        if: steps.prep.outputs.has-platforms == 'true'
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        if: steps.prep.outputs.has-platforms == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch container image
+        if: steps.prep.outputs.has-platforms == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: docker-ctx
+          file: docker-ctx/Dockerfile
+          platforms: ${{ steps.prep.outputs.platforms }}
+          push: true
+          tags: ${{ steps.prep.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.graal-version }}
+            org.opencontainers.image.title=GraalVM Community JDK ${{ needs.prepare.outputs.short-tag }}
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
+    needs: [prepare, build, container]
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') && (needs.container.result == 'success' || needs.container.result == 'failure' || needs.container.result == 'skipped') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -195,6 +398,7 @@ jobs:
       - name: Download build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
+          pattern: graalvm-community-*
           path: dist
           merge-multiple: true
 
@@ -213,24 +417,126 @@ jobs:
           done
           ls -la
 
-      - name: Create GitHub Release
+      - name: Generate release notes
+        shell: bash
+        env:
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          GRAAL_VERSION: ${{ needs.prepare.outputs.graal-version }}
+          GRAAL_DOCS_VER: ${{ needs.prepare.outputs.graal-docs-version }}
+          SHORT_TAG: ${{ needs.prepare.outputs.short-tag }}
+          JDK_MAJOR: ${{ needs.prepare.outputs.jdk-major }}
+          ASSET_PREFIX: ${{ needs.prepare.outputs.asset-prefix }}
+          IMAGE_REPO: ${{ needs.prepare.outputs.image-repo }}
+          IMAGE_TAG: ${{ needs.prepare.outputs.image-tag }}
+          IMAGE_PUSHED: ${{ needs.container.outputs.image-pushed }}
+        run: |
+          python3 - <<'EOF'
+          import os
+
+          repo = os.environ["REPO"]
+          owner_lower = os.environ["OWNER"].lower()
+          sha = os.environ["SHA"]
+          release_tag = os.environ["RELEASE_TAG"]
+          graal_version = os.environ["GRAAL_VERSION"]
+          docs_ver = os.environ["GRAAL_DOCS_VER"]
+          short_tag = os.environ["SHORT_TAG"]
+          jdk_major = os.environ["JDK_MAJOR"]
+          asset_prefix = os.environ["ASSET_PREFIX"]
+          image_repo = os.environ["IMAGE_REPO"]
+          image_tag = os.environ["IMAGE_TAG"]
+          image_pushed = os.environ["IMAGE_PUSHED"] == "true"
+
+          platforms = [
+              ("Linux (amd64)", f"{asset_prefix}_linux-x64_bin.tar.gz", "linux"),
+              ("Linux (aarch64)", f"{asset_prefix}_linux-aarch64_bin.tar.gz", "linux"),
+              ("macOS (aarch64)", f"{asset_prefix}_macos-aarch64_bin.tar.gz", "macos"),
+              ("Windows (amd64)", f"{asset_prefix}_windows-x64_bin.zip", "windows"),
+          ]
+
+          rows = []
+          for label, filename, instr in platforms:
+              if os.path.exists(os.path.join("dist", filename)):
+                  url = f"https://github.com/{repo}/releases/download/{release_tag}/{filename}"
+                  dl_cell = f"[:arrow_down: download]({url})"
+              else:
+                  dl_cell = "_not built_"
+              instr_url = f"https://www.graalvm.org/jdk{docs_ver}/docs/getting-started/{instr}/"
+              rows.append(f"| {label:<15} | {dl_cell} | [*instructions*]({instr_url}) |")
+
+          notes = [
+              "GraalVM is an advanced JDK with ahead-of-time Native Image compilation. You can use GraalVM just like any other Java Development Kit in your IDE.",
+              "",
+              f"The project website at https://www.graalvm.org/ describes how to [get started](https://www.graalvm.org/jdk{docs_ver}/docs/getting-started/). The release notes can be found on the website: https://www.graalvm.org/release-notes/{docs_ver}/.",
+              "",
+              f"Additional language runtimes such as [Python](https://github.com/oracle/graalpython/releases/tag/graal-{graal_version}), [JavaScript and Node.js](https://github.com/oracle/graaljs/releases/tag/graal-{graal_version}), designed for use with GraalVM {graal_version}, are available for download as standalone distributions in the related repositories.",
+              "",
+              "Here are the convenience links for the JDK base downloads of GraalVM:",
+              "",
+              f"| Platform        | Graal {short_tag} / JDK{jdk_major} | Instructions |",
+              "| --------------- | :---: | ------------ |",
+              *rows,
+              "",
+              f"Based on the commit: [https://github.com/{repo}/tree/{sha}](https://github.com/{repo}/tree/{sha}).",
+          ]
+
+          if image_pushed:
+              notes.extend(
+                  [
+                      "",
+                      "### Container Images",
+                      "",
+                      f"GraalVM Community container images for this version are available in the [GitHub Container Registry](https://github.com/users/{owner_lower}/packages/container/package/jdk-community).",
+                      "",
+                      "To pull GraalVM JDK with Docker:",
+                      "```",
+                      f"$ docker pull {image_repo}:{image_tag}",
+                      "```",
+                      "To use GraalVM JDK as a base image in a Dockerfile:",
+                      "```",
+                      f"FROM {image_repo}:{image_tag}",
+                      "```",
+                  ]
+              )
+
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(notes) + "\n")
+          EOF
+          cat release-notes.md
+
+      - name: Create or update GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          RELEASE_ARGS=()
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
-            RELEASE_ARGS+=(--prerelease)
-          fi
           if gh release view "${{ inputs.release-tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "${{ inputs.release-tag }}" dist/* \
               --repo "${{ github.repository }}" \
               --clobber
+            EDIT_ARGS=()
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false --latest)
+            fi
+            gh release edit "${{ inputs.release-tag }}" \
+              --repo "${{ github.repository }}" \
+              --title "${{ needs.prepare.outputs.release-title }}" \
+              --notes-file release-notes.md \
+              "${EDIT_ARGS[@]}"
           else
+            CREATE_ARGS=()
+            if [ "${{ inputs.prerelease }}" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            else
+              CREATE_ARGS+=(--latest)
+            fi
             gh release create "${{ inputs.release-tag }}" dist/* \
               --repo "${{ github.repository }}" \
               --target "${{ github.sha }}" \
-              --title "GraalVM Community ${{ inputs.release-tag }}" \
-              --generate-notes \
-              "${RELEASE_ARGS[@]}"
+              --title "${{ needs.prepare.outputs.release-title }}" \
+              --notes-file release-notes.md \
+              "${CREATE_ARGS[@]}"
           fi
