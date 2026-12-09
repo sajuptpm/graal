@@ -76,7 +76,7 @@ jobs:
             python-version: '3.11'
             archive-ext: tar.gz
           - os-name: darwin-aarch64
-            runner: macos-14
+            runner: macos-15
             mx-env: ce-darwin-aarch64
             python-version: '3.11'
             archive-ext: tar.gz
@@ -91,6 +91,7 @@ jobs:
       MX_GIT_CACHE: refcache
       MX_PATH: ${{ github.workspace }}/mx
       LANG: en_US.UTF-8
+      PYTHONIOENCODING: utf-8
 
     steps:
       - name: Checkout oracle/graal
@@ -147,7 +148,6 @@ jobs:
         shell: cmd
         env:
           MX_PYTHON: python
-          PYTHONIOENCODING: utf-8
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           set "JAVA_HOME=%JAVA_HOME:/=\%"
