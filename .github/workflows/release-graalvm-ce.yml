@@ -253,7 +253,11 @@ jobs:
           DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-dist-name)
           DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" paths "${DIST_NAME}")
           ASSET_FILE="${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
-          cp "${DIST_PATH}" "${{ github.workspace }}/${ASSET_FILE}"
+          if gzip -t "${DIST_PATH}" 2>/dev/null; then
+            cp "${DIST_PATH}" "${{ github.workspace }}/${ASSET_FILE}"
+          else
+            gzip -c "${DIST_PATH}" > "${{ github.workspace }}/${ASSET_FILE}"
+          fi
 
       - name: Build GraalVM CE (Windows)
         if: runner.os == 'Windows'
@@ -300,7 +304,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      image-pushed: ${{ steps.prep.outputs.has-platforms }}
+      image-pushed: ${{ steps.pushed.outputs.value }}
     steps:
       - name: Download Linux build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
@@ -386,6 +390,12 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ needs.prepare.outputs.graal-version }}
             org.opencontainers.image.title=GraalVM Community JDK ${{ needs.prepare.outputs.short-tag }}
+
+      - name: Record container push status
+        id: pushed
+        if: steps.prep.outputs.has-platforms == 'true'
+        shell: bash
+        run: echo "value=true" >> "${GITHUB_OUTPUT}"
 
   publish:
     name: Publish GitHub Release
