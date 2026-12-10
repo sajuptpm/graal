@@ -312,11 +312,15 @@ jobs:
         env:
           MX_SOURCES: sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM
         run: |
+          MAC_JAVA_HOME="${JAVA_HOME}"
+          if [ -d "${JAVA_HOME}/Contents/Home/bin" ]; then
+            MAC_JAVA_HOME="${JAVA_HOME}/Contents/Home"
+          fi
           cd vm
-          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-show
-          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" build --targets=GRAALVM
+          "${MX_PATH}/mx" --java-home "${MAC_JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-show
+          "${MX_PATH}/mx" --java-home "${MAC_JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" build --targets=GRAALVM
 
-          GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-home)
+          GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${MAC_JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-home)
           echo "= 'java --version' ============"
           "${GRAALVM_HOME}/bin/java" --version
           echo "==============================="
@@ -326,8 +330,8 @@ jobs:
             echo "==============================="
           fi
 
-          DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-dist-name)
-          DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" paths "${DIST_NAME}")
+          DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${MAC_JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-dist-name)
+          DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${MAC_JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" paths "${DIST_NAME}")
           ASSET_FILE="${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
           if gzip -t "${DIST_PATH}" 2>/dev/null; then
             cp "${DIST_PATH}" "${{ github.workspace }}/${ASSET_FILE}"
