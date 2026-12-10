@@ -1,0 +1,184 @@
+#
+# Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+# DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+#
+# The Universal Permissive License (UPL), Version 1.0
+#
+# Subject to the condition set forth below, permission is hereby granted to any
+# person obtaining a copy of this software, associated documentation and/or
+# data (collectively the "Software"), free of charge and under any and all patent
+# rights owned or freely licensable by each licensor hereunder covering either
+# (i) the unmodified Software as contributed or provided by such licensor, or
+# (ii) the Larger Works (as defined below), to deal in both
+#
+# (a) the Software, and
+#
+# (b) any piece of software and/or hardware listed in the lrgrwrks.txt file if
+# one is included with the Software each a "Larger Work" to which the Software
+# is contributed by such licensors),
+#
+# without restriction, including without limitation the rights to copy, create
+# derivative works of, display, perform, and distribute the Software and make,
+# use, sell, offer for sale, import, export, have made, and have sold the
+# Software and the Larger Work(s), and to sublicense the foregoing rights on
+# either these or other terms.
+#
+# This license is subject to the following condition:
+#
+# The above copyright notice and either this complete permission notice or at a
+# minimum a reference to the UPL must be included in all copies or substantial
+# portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+#
+
+name: Compare GraalVM CE Binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Platform to compare (Linux builds both x64 and aarch64)'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - linux
+          - linux-x64
+          - linux-aarch64
+          - windows
+          - macos
+      official-repo:
+        description: 'Official GraalVM CE releases repository'
+        required: true
+        default: 'graalvm/graalvm-ce-builds'
+        type: string
+      official-tag:
+        description: 'Official release tag to compare against'
+        required: true
+        default: 'graal-25.6.5.1'
+        type: string
+      fork-repo:
+        description: 'Fork repository hosting custom CE release assets'
+        required: true
+        default: 'sajuptpm/graal'
+        type: string
+      fork-tag:
+        description: 'Fork release tag to check'
+        required: true
+        default: 'graal-25.6.5.1-25i6'
+        type: string
+      fail-on-warning:
+        description: 'Fail the workflow if non-critical warnings are detected'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare comparison matrix
+    runs-on: ubuntu-22.04
+    outputs:
+      matrix: ${{ steps.build-matrix.outputs.matrix }}
+    steps:
+      - name: Select target platforms
+        id: build-matrix
+        shell: bash
+        env:
+          TARGET_PLATFORM: ${{ inputs.platform }}
+        run: |
+          python3 - <<'EOF'
+          import json
+          import os
+
+          selection = os.environ["TARGET_PLATFORM"]
+          all_targets = [
+              {"platform": "linux-x64",     "runner": "ubuntu-22.04"},
+              {"platform": "linux-aarch64", "runner": "ubuntu-24.04-arm"},
+              {"platform": "windows-x64",   "runner": "windows-2022"},
+              {"platform": "macos-aarch64", "runner": "macos-latest"},
+          ]
+
+          if selection == "all":
+              chosen = all_targets
+          elif selection == "linux":
+              chosen = [t for t in all_targets if t["platform"].startswith("linux-")]
+          elif selection == "windows":
+              chosen = [t for t in all_targets if t["platform"] == "windows-x64"]
+          elif selection == "macos":
+              chosen = [t for t in all_targets if t["platform"] == "macos-aarch64"]
+          else:
+              chosen = [t for t in all_targets if t["platform"] == selection]
+
+          if not chosen:
+              raise RuntimeError(f"Unsupported platform selection: {selection}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"matrix={json.dumps({'include': chosen})}\n")
+          EOF
+
+  compare:
+    name: Compare (${{ matrix.platform }})
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout comparison script
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          sparse-checkout: |
+            .github/scripts/compare-graalvm-ce.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Run GraalVM CE comparison (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          chmod +x .github/scripts/compare-graalvm-ce.sh
+          .github/scripts/compare-graalvm-ce.sh \
+            --platform "${{ matrix.platform }}" \
+            --official-repo "${{ inputs.official-repo }}" \
+            --official-tag "${{ inputs.official-tag }}" \
+            --fork-repo "${{ inputs.fork-repo }}" \
+            --fork-tag "${{ inputs.fork-tag }}" \
+            --work-dir "graal-compare-work" \
+            --fail-on-warning "${{ inputs.fail-on-warning }}"
+
+      - name: Run GraalVM CE comparison (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          "C:\Program Files\Git\bin\bash.exe" .github/scripts/compare-graalvm-ce.sh ^
+            --platform "${{ matrix.platform }}" ^
+            --official-repo "${{ inputs.official-repo }}" ^
+            --official-tag "${{ inputs.official-tag }}" ^
+            --fork-repo "${{ inputs.fork-repo }}" ^
+            --fork-tag "${{ inputs.fork-tag }}" ^
+            --work-dir "graal-compare-work" ^
+            --fail-on-warning "${{ inputs.fail-on-warning }}"
+
+      - name: Upload comparison reports
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: graal-compare-reports-${{ matrix.platform }}
+          path: graal-compare-work/reports
+          if-no-files-found: ignore
