@@ -193,7 +193,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     env:
@@ -375,7 +375,6 @@ jobs:
   container:
     name: Build and push GHCR container image
     needs: [prepare, build]
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -477,7 +476,6 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build, container]
-    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure') && (needs.container.result == 'success' || needs.container.result == 'failure' || needs.container.result == 'skipped') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
