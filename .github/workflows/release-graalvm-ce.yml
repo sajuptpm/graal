@@ -52,16 +52,41 @@ on:
         required: false
         default: false
         type: boolean
-      include-macos:
-        description: 'Include darwin-aarch64 (macOS arm64) build (may fail if hosted macOS runners are at capacity)'
-        required: false
-        default: false
-        type: boolean
       previous-tag:
-        description: 'Previous tag for changelog diff (leave blank to auto-detect previous graal-* tag)'
+        description: 'Previous tag for changelog diff (optional; leave blank to auto-detect)'
         required: false
         default: ''
         type: string
+      build-all:
+        description: 'Select all platforms (overrides individual platform checkboxes below)'
+        required: false
+        default: false
+        type: boolean
+      include-linux-x64:
+        description: 'Build linux-amd64 (platform-tag: linux-x64)'
+        required: false
+        default: true
+        type: boolean
+      include-linux-aarch64:
+        description: 'Build linux-aarch64 (platform-tag: linux-aarch64)'
+        required: false
+        default: true
+        type: boolean
+      include-windows-x64:
+        description: 'Build windows-amd64 (platform-tag: windows-x64)'
+        required: false
+        default: true
+        type: boolean
+      include-macos-aarch64:
+        description: 'Build darwin-aarch64 (platform-tag: macos-aarch64)'
+        required: false
+        default: false
+        type: boolean
+      push-container:
+        description: 'Build and push GHCR container image (when Linux builds run)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -72,6 +97,7 @@ jobs:
     runs-on: ubuntu-22.04
     outputs:
       matrix: ${{ steps.meta.outputs.matrix }}
+      has-linux: ${{ steps.meta.outputs.has-linux }}
       graal-version: ${{ steps.meta.outputs.graal-version }}
       graal-docs-version: ${{ steps.meta.outputs.graal-docs-version }}
       short-tag: ${{ steps.meta.outputs.short-tag }}
@@ -134,33 +160,42 @@ jobs:
           image_repo = f"ghcr.io/{owner_lower}/jdk-community"
           image_tag = f"{short_tag}-{jdk_version}"
 
-          matrix_list = [
-              {
-                  "os-name": "linux-amd64",
-                  "platform-tag": "linux-x64",
-                  "runner": "ubuntu-22.04",
-                  "mx-env": "ce",
-                  "python-version": "3.8",
-                  "archive-ext": "tar.gz",
-              },
-              {
-                  "os-name": "linux-aarch64",
-                  "platform-tag": "linux-aarch64",
-                  "runner": "ubuntu-24.04-arm",
-                  "mx-env": "ce-aarch64",
-                  "python-version": "3.11",
-                  "archive-ext": "tar.gz",
-              },
-              {
-                  "os-name": "windows-amd64",
-                  "platform-tag": "windows-x64",
-                  "runner": "windows-2022",
-                  "mx-env": "ce-win",
-                  "python-version": "3.8",
-                  "archive-ext": "zip",
-              },
-          ]
-          if os.environ.get("INCLUDE_MACOS") == "true":
+          build_all = os.environ.get("BUILD_ALL") == "true"
+          matrix_list = []
+          if build_all or os.environ.get("INCLUDE_LINUX_X64") == "true":
+              matrix_list.append(
+                  {
+                      "os-name": "linux-amd64",
+                      "platform-tag": "linux-x64",
+                      "runner": "ubuntu-22.04",
+                      "mx-env": "ce",
+                      "python-version": "3.8",
+                      "archive-ext": "tar.gz",
+                  }
+              )
+          if build_all or os.environ.get("INCLUDE_LINUX_AARCH64") == "true":
+              matrix_list.append(
+                  {
+                      "os-name": "linux-aarch64",
+                      "platform-tag": "linux-aarch64",
+                      "runner": "ubuntu-24.04-arm",
+                      "mx-env": "ce-aarch64",
+                      "python-version": "3.11",
+                      "archive-ext": "tar.gz",
+                  }
+              )
+          if build_all or os.environ.get("INCLUDE_WINDOWS_X64") == "true":
+              matrix_list.append(
+                  {
+                      "os-name": "windows-amd64",
+                      "platform-tag": "windows-x64",
+                      "runner": "windows-2022",
+                      "mx-env": "ce-win",
+                      "python-version": "3.8",
+                      "archive-ext": "zip",
+                  }
+              )
+          if build_all or os.environ.get("INCLUDE_MACOS_AARCH64") == "true":
               matrix_list.append(
                   {
                       "os-name": "darwin-aarch64",
@@ -172,8 +207,14 @@ jobs:
                   }
               )
 
+          if not matrix_list:
+              raise RuntimeError("No platforms selected! Check 'build-all' or at least one platform checkbox.")
+
+          has_linux = any(m["os-name"].startswith("linux-") for m in matrix_list)
+
           outputs = {
               "matrix": json.dumps({"include": matrix_list}),
+              "has-linux": "true" if has_linux else "false",
               "graal-version": graal_version,
               "graal-docs-version": graal_docs_version,
               "short-tag": short_tag,
@@ -190,7 +231,11 @@ jobs:
           EOF
         env:
           REPO_OWNER: ${{ github.repository_owner }}
-          INCLUDE_MACOS: ${{ inputs.include-macos }}
+          BUILD_ALL: ${{ inputs.build-all }}
+          INCLUDE_LINUX_X64: ${{ inputs.include-linux-x64 }}
+          INCLUDE_LINUX_AARCH64: ${{ inputs.include-linux-aarch64 }}
+          INCLUDE_WINDOWS_X64: ${{ inputs.include-windows-x64 }}
+          INCLUDE_MACOS_AARCH64: ${{ inputs.include-macos-aarch64 }}
 
   build:
     name: Build GraalVM CE (${{ matrix.os-name }})
@@ -384,6 +429,7 @@ jobs:
   container:
     name: Build and push GHCR container image
     needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.has-linux == 'true' && inputs.push-container }}
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -485,6 +531,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, build, container]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.container.result == 'success' || needs.container.result == 'skipped') }}
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -634,6 +681,16 @@ jobs:
                   return desc
               return ""
 
+          # Discover any pre-existing assets on the release tag so partial updates keep existing links
+          existing_assets = {}
+          rc_rel, rel_json, _ = run_cmd(["gh", "release", "view", release_tag, "--repo", repo, "--json", "assets"])
+          if rc_rel == 0 and rel_json:
+              try:
+                  for asset in json.loads(rel_json).get("assets", []):
+                      existing_assets[asset["name"]] = asset.get("size", 0)
+              except Exception:
+                  pass
+
           # Build download table
           platforms = [
               ("Linux (amd64)", f"{asset_prefix}_linux-x64_bin.tar.gz", "linux"),
@@ -645,9 +702,12 @@ jobs:
           rows = []
           for label, filename, instr in platforms:
               fpath = os.path.join("dist", filename)
+              url = f"https://github.com/{repo}/releases/download/{release_tag}/{filename}"
               if os.path.exists(fpath):
-                  url = f"https://github.com/{repo}/releases/download/{release_tag}/{filename}"
                   mb = os.path.getsize(fpath) / (1024 * 1024)
+                  dl_cell = f"[:arrow_down: download]({url}) ({mb:.1f} MB)"
+              elif filename in existing_assets:
+                  mb = existing_assets[filename] / (1024 * 1024)
                   dl_cell = f"[:arrow_down: download]({url}) ({mb:.1f} MB)"
               else:
                   dl_cell = "_not built_"
