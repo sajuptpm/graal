@@ -232,15 +232,91 @@ jobs:
           mkdir -p jdk-dl
           "${MX_PATH}/mx" --java-home= fetch-jdk --jdk-id labsjdk-ce-latest --to jdk-dl --alias "${JAVA_HOME}"
 
-      - name: Build GraalVM CE (Unix)
-        if: runner.os != 'Windows'
+      - name: Tag local HEAD for release version when not prerelease
+        if: ${{ !inputs.prerelease }}
         shell: bash
         run: |
-          cd vm
-          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-show
-          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" build --targets=GRAALVM
+          TAG_NAME="vm-${{ needs.prepare.outputs.graal-version }}"
+          if ! git tag --points-at HEAD | grep -qx "${TAG_NAME}"; then
+            git tag -f "${TAG_NAME}" HEAD
+            echo "Tagged local HEAD with ${TAG_NAME} (drops -dev suffix in GraalVM metadata)"
+          fi
 
-          GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-home)
+      - name: Build GraalVM CE (Linux in Oracle Linux 8 container for GLIBC 2.28 compat)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          MX_SOURCES: sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM
+        run: |
+          HOST_UID=$(id -u)
+          HOST_GID=$(id -g)
+          ASSET_FILE="${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
+          docker run --rm \
+            -v "${{ github.workspace }}:${{ github.workspace }}" \
+            -w "${{ github.workspace }}/vm" \
+            -e "JAVA_HOME=${JAVA_HOME}" \
+            -e "MX_PATH=${MX_PATH}" \
+            -e "MX_GIT_CACHE=${MX_GIT_CACHE}" \
+            -e "MX_ENV=${{ matrix.mx-env }}" \
+            -e "MX_SOURCES=${MX_SOURCES}" \
+            -e "WORKSPACE=${{ github.workspace }}" \
+            -e "ASSET_FILE=${ASSET_FILE}" \
+            -e "HOST_UID=${HOST_UID}" \
+            -e "HOST_GID=${HOST_GID}" \
+            -e "LANG=en_US.UTF-8" \
+            -e "PYTHONIOENCODING=utf-8" \
+            oraclelinux:8 bash -euo pipefail -c '
+              cleanup() { chown -R "${HOST_UID}:${HOST_GID}" "${WORKSPACE}"; }
+              trap cleanup EXIT
+              dnf install -y gcc-toolset-12 git tar gzip findutils which diffutils glibc-devel zlib-devel freetype-devel fontconfig-devel glibc-langpack-en
+              if dnf install -y python3.11; then
+                export MX_PYTHON=/usr/bin/python3.11
+              elif dnf install -y python39; then
+                export MX_PYTHON=/usr/bin/python3.9
+              else
+                dnf install -y python38
+                export MX_PYTHON=/usr/bin/python3.8
+              fi
+              dnf clean all
+              # gcc-toolset-12 enable script uses unbound variables
+              set +u
+              source /opt/rh/gcc-toolset-12/enable
+              set -u
+              git config --global --add safe.directory "*"
+
+              "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${MX_ENV}" --sources="${MX_SOURCES}" graalvm-show
+              "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${MX_ENV}" --sources="${MX_SOURCES}" build --targets=GRAALVM
+
+              GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${MX_ENV}" --sources="${MX_SOURCES}" graalvm-home)
+              echo "= java --version ============"
+              "${GRAALVM_HOME}/bin/java" --version
+              echo "============================="
+              if [ -f "${GRAALVM_HOME}/bin/native-image" ]; then
+                echo "= native-image --version ===="
+                "${GRAALVM_HOME}/bin/native-image" --version
+                echo "============================="
+              fi
+
+              DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${MX_ENV}" --sources="${MX_SOURCES}" graalvm-dist-name)
+              DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${MX_ENV}" --sources="${MX_SOURCES}" paths "${DIST_NAME}")
+              if gzip -t "${DIST_PATH}" 2>/dev/null; then
+                cp "${DIST_PATH}" "${WORKSPACE}/${ASSET_FILE}"
+              else
+                gzip -c "${DIST_PATH}" > "${WORKSPACE}/${ASSET_FILE}"
+              fi
+            '
+
+      - name: Build GraalVM CE (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MX_SOURCES: sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM
+        run: |
+          cd vm
+          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-show
+          "${MX_PATH}/mx" --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" build --targets=GRAALVM
+
+          GRAALVM_HOME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-home)
           echo "= 'java --version' ============"
           "${GRAALVM_HOME}/bin/java" --version
           echo "==============================="
@@ -250,8 +326,8 @@ jobs:
             echo "==============================="
           fi
 
-          DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" graalvm-dist-name)
-          DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" paths "${DIST_NAME}")
+          DIST_NAME=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" graalvm-dist-name)
+          DIST_PATH=$("${MX_PATH}/mx" --quiet --no-warning --java-home "${JAVA_HOME}" --env "${{ matrix.mx-env }}" --sources="${MX_SOURCES}" paths "${DIST_NAME}")
           ASSET_FILE="${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
           if gzip -t "${DIST_PATH}" 2>/dev/null; then
             cp "${DIST_PATH}" "${{ github.workspace }}/${ASSET_FILE}"
@@ -264,15 +340,16 @@ jobs:
         shell: cmd
         env:
           MX_PYTHON: python
+          MX_SOURCES: sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM
         run: |
           call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
           set "JAVA_HOME=%JAVA_HOME:/=\%"
           set "MX_PATH=%MX_PATH:/=\%"
           cd vm
-          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-show || exit /b 1
-          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" build --targets=GRAALVM || exit /b 1
+          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" --sources="%MX_SOURCES%" graalvm-show || exit /b 1
+          call "%MX_PATH%\mx.cmd" --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" --sources="%MX_SOURCES%" build --targets=GRAALVM || exit /b 1
 
-          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-home > graalvm_home.txt || exit /b 1
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" --sources="%MX_SOURCES%" graalvm-home > graalvm_home.txt || exit /b 1
           set /p GRAALVM_HOME=<graalvm_home.txt
           set "GRAALVM_HOME=%GRAALVM_HOME:/=\%"
           "%GRAALVM_HOME%\bin\java.exe" --version || exit /b 1
@@ -282,12 +359,12 @@ jobs:
             call "%GRAALVM_HOME%\bin\native-image.cmd" --version || exit /b 1
           )
 
-          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" graalvm-dist-name > dist_name.txt || exit /b 1
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" --sources="%MX_SOURCES%" graalvm-dist-name > dist_name.txt || exit /b 1
           set /p DIST_NAME=<dist_name.txt
-          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" paths "%DIST_NAME%" > dist_path.txt || exit /b 1
+          call "%MX_PATH%\mx.cmd" --quiet --no-warning --java-home "%JAVA_HOME%" --env "${{ matrix.mx-env }}" --sources="%MX_SOURCES%" paths "%DIST_NAME%" > dist_path.txt || exit /b 1
           set /p DIST_PATH=<dist_path.txt
           set "ASSET_FILE=${{ needs.prepare.outputs.asset-prefix }}_${{ matrix.platform-tag }}_bin.${{ matrix.archive-ext }}"
-          copy /Y "%DIST_PATH:/=\%" "${{ github.workspace }}\%ASSET_FILE%" || exit /b 1
+          python -c "import os, zipfile; src=r'%DIST_PATH:/=\%'; dst=r'${{ github.workspace }}\%ASSET_FILE%'; print(f'Recompressing {src} -> {dst}'); zout=zipfile.ZipFile(dst,'w',zipfile.ZIP_DEFLATED,compresslevel=6); zin=zipfile.ZipFile(src,'r'); [zout.writestr(info, zin.read(info.filename), compress_type=(zipfile.ZIP_STORED if info.is_dir() else zipfile.ZIP_DEFLATED)) for info in zin.infolist()]; zin.close(); zout.close(); print(f'Size: {os.path.getsize(src)} -> {os.path.getsize(dst)} bytes')" || exit /b 1
 
       - name: Upload GraalVM CE archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1

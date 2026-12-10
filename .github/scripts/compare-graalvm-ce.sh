@@ -400,7 +400,7 @@ while IFS= read -r line; do
       fpath=$(echo "$line" | sed -E 's/^Files (.*) and .* differ$/\1/')
       rel="${fpath#$OFF_HOME/}"
       case "$rel" in
-        *.so|*.so.*|*.dylib|*.dll|*.exe|*.lib|*.a|*.o|*.obj|*.pdb|bin/*|lib/server/*|lib/svm/*|lib/modules|lib/ct.sym|lib/src.zip|jmods/*)
+        *.so|*.so.*|*.dylib|*.dll|*.exe|*.lib|*.a|*.o|*.obj|*.pdb|*.jar|*.zip|*.jmod|bin/*|lib/server/*|lib/svm/*|lib/modules|lib/ct.sym|jmods/*)
           BINARY_DIFFS_CNT=$((BINARY_DIFFS_CNT + 1))
           ;;
         *)
@@ -521,8 +521,14 @@ case "$PLATFORM" in
     fi
     ;;
   windows-x64)
-    echo "Windows runtime dependencies (java.exe / native-image Driver):"
-    [ -f "$FORK_HOME/bin/native-image.exe" ] && add_good "Windows native-image.exe built natively." || add_warning "Windows native-image.exe missing (check if .cmd wrapper only)."
+    echo "Windows runtime dependencies (java.exe / native-image launcher):"
+    OFF_NI_EXE=$([ -f "$OFF_HOME/bin/native-image.exe" ] && echo "exe" || echo "cmd")
+    FORK_NI_EXE=$([ -f "$FORK_HOME/bin/native-image.exe" ] && echo "exe" || echo "cmd")
+    if [ "$OFF_NI_EXE" = "$FORK_NI_EXE" ]; then
+      add_good "Windows native-image launcher format matches official (${FORK_NI_EXE})."
+    else
+      add_warning "Windows native-image launcher differs: official=${OFF_NI_EXE}, fork=${FORK_NI_EXE}."
+    fi
     ;;
 esac
 
