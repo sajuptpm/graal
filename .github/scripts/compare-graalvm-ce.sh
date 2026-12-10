@@ -182,6 +182,15 @@ ver_le() {
   [ "$(printf '%s\n%s\n' "$a" "$b" | sort -V | head -n 1)" = "$a" ]
 }
 
+to_py_path() {
+  local p="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$p"
+  else
+    echo "$p"
+  fi
+}
+
 extract_archive() {
   local archive="$1"
   local dest="$2"
@@ -196,14 +205,20 @@ extract_archive() {
       local tmp_unzip="${dest}.tmp_unzip"
       rm -rf "$tmp_unzip"
       mkdir -p "$tmp_unzip"
-      unzip -q "$archive" -d "$tmp_unzip"
+      if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$archive" -d "$tmp_unzip"
+      elif [ -n "$PYTHON_BIN" ]; then
+        "$PYTHON_BIN" -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$(to_py_path "$archive")" "$(to_py_path "$tmp_unzip")"
+      else
+        echo "ERROR: Neither unzip nor Python available to extract $archive" >&2
+        return 1
+      fi
       local top_count
       top_count=$(find "$tmp_unzip" -mindepth 1 -maxdepth 1 | wc -l | tr -d '[:space:]')
       if [ "$top_count" = "1" ]; then
         local top_dir
         top_dir=$(find "$tmp_unzip" -mindepth 1 -maxdepth 1 -type d)
         if [ -n "$top_dir" ]; then
-          # Move regular files and dotfiles safely without requiring shopt dotglob
           (cd "$top_dir" && tar -cf - .) | (cd "$dest" && tar -xf -)
         else
           (cd "$tmp_unzip" && tar -cf - .) | (cd "$dest" && tar -xf -)
@@ -228,8 +243,24 @@ list_archive_entries() {
       tar -tzf "$archive" | sed 's#^[^/]*/##' | sed '/^$/d' | sort > "$out_file"
       ;;
     *.zip)
-      unzip -Z1 "$archive" 2>/dev/null | sed 's#^[^/]*/##' | sed '/^$/d' | sort > "$out_file" || \
-        unzip -l "$archive" | awk 'NR>3 && NF>=4 && $1 != "---------" {print $4}' | sed 's#^[^/]*/##' | sed '/^$/d' | sort > "$out_file"
+      if [ -n "$PYTHON_BIN" ]; then
+        "$PYTHON_BIN" -c "
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as zf:
+    entries = set()
+    for info in zf.infolist():
+        if info.is_dir():
+            continue
+        p = info.filename.split('/', 1)[1] if '/' in info.filename else info.filename
+        if p:
+            entries.add(p)
+    for e in sorted(entries):
+        print(e)
+" "$(to_py_path "$archive")" > "$out_file"
+      elif command -v unzip >/dev/null 2>&1; then
+        unzip -Z1 "$archive" 2>/dev/null | sed 's#^[^/]*/##' | sed '/^$/d' | sort > "$out_file" || \
+          unzip -l "$archive" | awk 'NR>3 && NF>=4 && $1 != "---------" {print $4}' | sed 's#^[^/]*/##' | sed '/^$/d' | sort > "$out_file"
+      fi
       ;;
   esac
 }
@@ -351,12 +382,26 @@ else
   add_expected "Archives are NOT byte-for-byte identical (expected due to timestamps, host compiler toolchains, and compression)."
 fi
 
-if [ "$PLATFORM" = "windows-x64" ]; then
-  OFF_PDB_CNT=$(unzip -Z1 "$OFF_ARCHIVE" 2>/dev/null | grep -ic '\.pdb$' || true)
-  FORK_PDB_CNT=$(unzip -Z1 "$FORK_ARCHIVE" 2>/dev/null | grep -ic '\.pdb$' || true)
-  ZIP_METHOD_FORK=$(unzip -lv "$FORK_ARCHIVE" 2>/dev/null | awk 'NR>3 && $2 ~ /^(Stored|Defl:.)/ {print $2; exit}' || echo "unknown")
-  echo "Windows ZIP .pdb count: official=${OFF_PDB_CNT}, fork=${FORK_PDB_CNT} | fork method=${ZIP_METHOD_FORK}"
-  unzip -lv "$FORK_ARCHIVE" 2>/dev/null | tail -n 5 || true
+if [ "$PLATFORM" = "windows-x64" ] && [ -n "$PYTHON_BIN" ]; then
+  eval "$("$PYTHON_BIN" -c '
+import sys, zipfile
+def stats(p):
+    with zipfile.ZipFile(p) as z:
+        pdbs = sum(1 for i in z.infolist() if i.filename.lower().endswith(".pdb"))
+        methods = {i.compress_type for i in z.infolist() if not i.is_dir() and i.file_size > 0}
+        m = "Deflated" if zipfile.ZIP_DEFLATED in methods else ("Stored" if zipfile.ZIP_STORED in methods else "Other")
+        tot_u = sum(i.file_size for i in z.infolist())
+        tot_c = sum(i.compress_size for i in z.infolist())
+        return pdbs, m, tot_u, tot_c
+op, om, ou, oc = stats(sys.argv[1])
+fp, fm, fu, fc = stats(sys.argv[2])
+print(f"OFF_PDB_CNT={op}")
+print(f"FORK_PDB_CNT={fp}")
+print(f"ZIP_METHOD_FORK={fm}")
+print(f"WIN_UNCOMP_OFF={ou}")
+print(f"WIN_UNCOMP_FORK={fu}")
+' "$(to_py_path "$OFF_ARCHIVE")" "$(to_py_path "$FORK_ARCHIVE")")"
+  echo "Windows ZIP .pdb count: official=${OFF_PDB_CNT}, fork=${FORK_PDB_CNT} | fork method=${ZIP_METHOD_FORK} | uncompressed: off=${WIN_UNCOMP_OFF}, fork=${WIN_UNCOMP_FORK}"
 fi
 
 ABS_PCT=$(awk -v p="$PCT_DIFF" 'BEGIN { if (p < 0) p = -p; printf "%.0f", p }')
