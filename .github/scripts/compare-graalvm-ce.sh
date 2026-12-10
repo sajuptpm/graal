@@ -120,6 +120,27 @@ EXPECTED_ITEMS=()
 WARNING_ITEMS=()
 CRITICAL_ITEMS=()
 
+OFF_GLIBC_SUM="n/a"
+FORK_GLIBC_SUM="n/a"
+LDD_BROKEN_FORK="n/a"
+SYMLINKS_OFF="n/a"
+SYMLINKS_FORK="n/a"
+BIN_PERM_BAD=0
+CACERTS_OFF=0
+CACERTS_FORK=0
+AOT_TIME_OFF="n/a"
+AOT_TIME_FORK="n/a"
+AOT_SIZE_OFF="n/a"
+AOT_SIZE_FORK="n/a"
+ZIP_METHOD_FORK="n/a"
+
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+  PYTHON_BIN="python"
+fi
+
 add_good()     { GOOD_ITEMS+=("$1"); echo "[GOOD] $1"; }
 add_expected() { EXPECTED_ITEMS+=("$1"); echo "[INFO / EXPECTED DIFF] $1"; }
 add_warning()  { WARNING_ITEMS+=("$1"); echo "[WARNING / CHECK] $1"; }
@@ -333,7 +354,8 @@ fi
 if [ "$PLATFORM" = "windows-x64" ]; then
   OFF_PDB_CNT=$(unzip -Z1 "$OFF_ARCHIVE" 2>/dev/null | grep -ic '\.pdb$' || true)
   FORK_PDB_CNT=$(unzip -Z1 "$FORK_ARCHIVE" 2>/dev/null | grep -ic '\.pdb$' || true)
-  echo "Windows ZIP .pdb count: official=${OFF_PDB_CNT}, fork=${FORK_PDB_CNT}"
+  ZIP_METHOD_FORK=$(unzip -lv "$FORK_ARCHIVE" 2>/dev/null | awk 'NR>3 && $2 ~ /^(Stored|Defl:.)/ {print $2; exit}' || echo "unknown")
+  echo "Windows ZIP .pdb count: official=${OFF_PDB_CNT}, fork=${FORK_PDB_CNT} | fork method=${ZIP_METHOD_FORK}"
   unzip -lv "$FORK_ARCHIVE" 2>/dev/null | tail -n 5 || true
 fi
 
@@ -495,29 +517,75 @@ else
   add_expected "lib/src.zip differs (official CI passes '--sources=sdk:GRAAL_SDK,truffle:TRUFFLE_API,compiler:GRAAL,substratevm:SVM'; workflow does not)."
 fi
 
-section "9. Check 5: OS ABI / Shared Library Compatibility"
+section "9. Check 5: OS ABI, Shared Lib Deps, Symlinks & Security Compatibility"
+if [ -f "$OFF_HOME/lib/security/cacerts" ] && [ -f "$FORK_HOME/lib/security/cacerts" ]; then
+  CACERTS_OFF=$(file_size_bytes "$OFF_HOME/lib/security/cacerts")
+  CACERTS_FORK=$(file_size_bytes "$FORK_HOME/lib/security/cacerts")
+  echo "lib/security/cacerts size: official=${CACERTS_OFF} B, fork=${CACERTS_FORK} B"
+  if [ "$CACERTS_OFF" -eq "$CACERTS_FORK" ] && cmp -s "$OFF_HOME/lib/security/cacerts" "$FORK_HOME/lib/security/cacerts"; then
+    add_good "Security truststore (lib/security/cacerts) matches 100% (${CACERTS_FORK} B)."
+  elif [ "$CACERTS_FORK" -gt 10000 ]; then
+    add_warning "lib/security/cacerts differs in size/bytes (official=${CACERTS_OFF} B, fork=${CACERTS_FORK} B)."
+  else
+    add_critical "lib/security/cacerts missing or suspiciously small (${CACERTS_FORK} B)!"
+  fi
+else
+  add_critical "lib/security/cacerts missing in official or fork!"
+fi
+
 case "$PLATFORM" in
   linux-*)
+    SYMLINKS_OFF=$(find "$OFF_HOME" -type l | wc -l | tr -d '[:space:]')
+    SYMLINKS_FORK=$(find "$FORK_HOME" -type l | wc -l | tr -d '[:space:]')
+    echo "Symlinks count: official=${SYMLINKS_OFF}, fork=${SYMLINKS_FORK}"
+    [ "$SYMLINKS_OFF" = "$SYMLINKS_FORK" ] && add_good "Symlink count matches official (${SYMLINKS_FORK})." || add_warning "Symlink count differs: official=${SYMLINKS_OFF}, fork=${SYMLINKS_FORK}."
+
+    BIN_PERM_BAD=$(find "$FORK_HOME/bin" -type f ! -perm -111 | wc -l | tr -d '[:space:]')
+    [ "$BIN_PERM_BAD" -eq 0 ] && add_good "All files in fork bin/ have executable (+x) permission." || add_critical "${BIN_PERM_BAD} file(s) in fork bin/ lack executable permission!"
+
+    LDD_BROKEN_FORK=0
     for bin_rel in "lib/libjvmcicompiler.so" "lib/svm/bin/native-image"; do
       off_g=$(max_glibc_version "$OFF_HOME/$bin_rel")
       fork_g=$(max_glibc_version "$FORK_HOME/$bin_rel")
       echo "${bin_rel} max GLIBC symbol: official=${off_g:-n/a}, fork=${fork_g:-n/a}"
+      [ "$bin_rel" = "lib/svm/bin/native-image" ] && OFF_GLIBC_SUM="${off_g:-n/a}" && FORK_GLIBC_SUM="${fork_g:-n/a}"
       if [ -n "$off_g" ] && [ -n "$fork_g" ]; then
         off_v="${off_g#GLIBC_}"
         fork_v="${fork_g#GLIBC_}"
         if ver_le "$fork_v" "$off_v"; then
           add_good "${bin_rel} GLIBC requirement (${fork_g}) <= official (${off_g})"
         else
-          add_warning "${bin_rel} requires newer ${fork_g} than official ${off_g} (built on Ubuntu runner vs Oracle Linux; verify target distros like OL9 glibc 2.34)."
+          add_warning "${bin_rel} requires newer ${fork_g} than official ${off_g} (verify target distros)."
         fi
       fi
+      if command -v ldd >/dev/null 2>&1 && [ -f "$FORK_HOME/$bin_rel" ]; then
+        miss=$(ldd "$FORK_HOME/$bin_rel" 2>&1 | grep -c "not found" || true)
+        LDD_BROKEN_FORK=$((LDD_BROKEN_FORK + miss))
+      fi
     done
+    [ "$LDD_BROKEN_FORK" -eq 0 ] && add_good "ldd reports 0 missing shared-library dependencies in fork binaries." || add_critical "ldd found ${LDD_BROKEN_FORK} missing shared-library dependency!"
     ;;
   macos-aarch64)
+    SYMLINKS_OFF=$(find "$OFF_HOME" -type l | wc -l | tr -d '[:space:]')
+    SYMLINKS_FORK=$(find "$FORK_HOME" -type l | wc -l | tr -d '[:space:]')
+    echo "Symlinks count: official=${SYMLINKS_OFF}, fork=${SYMLINKS_FORK}"
+    [ "$SYMLINKS_OFF" = "$SYMLINKS_FORK" ] && add_good "Symlink count matches official (${SYMLINKS_FORK})." || add_warning "Symlink count differs: official=${SYMLINKS_OFF}, fork=${SYMLINKS_FORK}."
+
+    BIN_PERM_BAD=$(find "$FORK_HOME/bin" -type f ! -perm -111 | wc -l | tr -d '[:space:]')
+    [ "$BIN_PERM_BAD" -eq 0 ] && add_good "All files in fork bin/ have executable (+x) permission." || add_critical "${BIN_PERM_BAD} file(s) in fork bin/ lack executable permission!"
+
     if command -v vtool >/dev/null 2>&1 && [ -f "$FORK_HOME/lib/libjvmcicompiler.dylib" ]; then
       echo "--- vtool minos comparison (libjvmcicompiler.dylib) ---"
+      OFF_GLIBC_SUM=$(vtool -show-build "$OFF_HOME/lib/libjvmcicompiler.dylib" 2>/dev/null | awk '/minos/{print "minos "$2; exit}' || echo "n/a")
+      FORK_GLIBC_SUM=$(vtool -show-build "$FORK_HOME/lib/libjvmcicompiler.dylib" 2>/dev/null | awk '/minos/{print "minos "$2; exit}' || echo "n/a")
       vtool -show-build "$OFF_HOME/lib/libjvmcicompiler.dylib" | grep -E "minos|sdk" || true
       vtool -show-build "$FORK_HOME/lib/libjvmcicompiler.dylib" | grep -E "minos|sdk" || true
+      [ "$OFF_GLIBC_SUM" = "$FORK_GLIBC_SUM" ] && add_good "macOS minos target matches (${FORK_GLIBC_SUM})." || add_warning "macOS minos differs: official=${OFF_GLIBC_SUM}, fork=${FORK_GLIBC_SUM}."
+    fi
+    if command -v otool >/dev/null 2>&1; then
+      BAD_RPATH=$(otool -L "$FORK_HOME/lib/libjvmcicompiler.dylib" "$FORK_HOME/lib/svm/bin/native-image" 2>/dev/null | grep -Ec "/Users/runner/|/var/folders/" || true)
+      LDD_BROKEN_FORK="$BAD_RPATH"
+      [ "$BAD_RPATH" -eq 0 ] && add_good "otool -L shows no hardcoded runner workspace paths." || add_warning "otool -L found ${BAD_RPATH} hardcoded local path reference(s)."
     fi
     ;;
   windows-x64)
@@ -528,6 +596,11 @@ case "$PLATFORM" in
       add_good "Windows native-image launcher format matches official (${FORK_NI_EXE})."
     else
       add_warning "Windows native-image launcher differs: official=${OFF_NI_EXE}, fork=${FORK_NI_EXE}."
+    fi
+    if [ "$ZIP_METHOD_FORK" = "Stored" ]; then
+      add_warning "Windows fork ZIP uses 'Stored' (0% compression); Deflate expected."
+    elif [ "$ZIP_METHOD_FORK" != "n/a" ]; then
+      add_good "Windows fork ZIP uses compression method '${ZIP_METHOD_FORK}'."
     fi
     ;;
 esac
@@ -599,12 +672,23 @@ for kind in official fork; do
   mkdir -p "$HELLO_CLS_DIR"
   HELLO_BIN="$WORK_DIR/hello-${kind}${EXE_SUFFIX}"
   rm -f "$HELLO_BIN"
+  AOT_T0=$(date +%s)
   if "$JDK_HOME/bin/javac${EXE_SUFFIX}" -d "$HELLO_CLS_DIR" "$WORK_DIR/Hello.java" && \
      run_native_image "$JDK_HOME" -cp "$HELLO_CLS_DIR" Hello -o "$WORK_DIR/hello-${kind}"; then
+    AOT_T1=$(date +%s)
+    AOT_ELAPSED=$((AOT_T1 - AOT_T0))
+    AOT_BIN_SZ=$(file_size_bytes "$HELLO_BIN")
+    if [ "$kind" = "official" ]; then
+      AOT_TIME_OFF="${AOT_ELAPSED}s"
+      AOT_SIZE_OFF="${AOT_BIN_SZ}"
+    else
+      AOT_TIME_FORK="${AOT_ELAPSED}s"
+      AOT_SIZE_FORK="${AOT_BIN_SZ}"
+    fi
     HELLO_OUT=$("$HELLO_BIN" | tr -d '\r\n')
-    echo "Native binary output: '${HELLO_OUT}'"
+    echo "Native binary: size=${AOT_BIN_SZ} bytes, compile_time=${AOT_ELAPSED}s, output='${HELLO_OUT}'"
     if [ "$HELLO_OUT" = "ok" ]; then
-      add_good "${kind}: native-image AOT compiled and executed Hello.java ('ok')."
+      add_good "${kind}: native-image AOT compiled and executed Hello.java ('ok', ${AOT_BIN_SZ} B in ${AOT_ELAPSED}s)."
     else
       add_critical "${kind}: native-image Hello output was '${HELLO_OUT}', expected 'ok'!"
     fi
@@ -631,6 +715,295 @@ if [ -f "$WORK_DIR/reports/ni_ver_official.txt" ] && [ -f "$WORK_DIR/reports/ni_
   else
     add_warning "native-image --version output differs slightly (see diff above)."
   fi
+fi
+
+section "10B. Subcomponent Version, Size & Quality Comparison Tables"
+if [ -n "$PYTHON_BIN" ]; then
+  PY_OFF_HOME="$OFF_HOME"
+  PY_FORK_HOME="$FORK_HOME"
+  PY_REPORTS_DIR="$WORK_DIR/reports"
+  if command -v cygpath >/dev/null 2>&1; then
+    PY_OFF_HOME=$(cygpath -m "$OFF_HOME")
+    PY_FORK_HOME=$(cygpath -m "$FORK_HOME")
+    PY_REPORTS_DIR=$(cygpath -m "$WORK_DIR/reports")
+  fi
+
+  CMP_PLATFORM="$PLATFORM" \
+  CMP_OFF_HOME="$PY_OFF_HOME" \
+  CMP_FORK_HOME="$PY_FORK_HOME" \
+  CMP_REPORTS_DIR="$PY_REPORTS_DIR" \
+  CMP_OFF_SIZE="$OFF_SIZE" \
+  CMP_FORK_SIZE="$FORK_SIZE" \
+  CMP_ARCHIVES_IDENTICAL="$ARCHIVES_IDENTICAL" \
+  CMP_OFF_SRC_CNT="$OFF_SRC_CNT" \
+  CMP_FORK_SRC_CNT="$FORK_SRC_CNT" \
+  CMP_ONLY_FORK_CNT="$ONLY_FORK_CNT" \
+  CMP_OFF_GLIBC="$OFF_GLIBC_SUM" \
+  CMP_FORK_GLIBC="$FORK_GLIBC_SUM" \
+  CMP_LDD_BROKEN="$LDD_BROKEN_FORK" \
+  CMP_SYMLINKS_OFF="$SYMLINKS_OFF" \
+  CMP_SYMLINKS_FORK="$SYMLINKS_FORK" \
+  CMP_BIN_PERM_BAD="$BIN_PERM_BAD" \
+  CMP_CACERTS_OFF="$CACERTS_OFF" \
+  CMP_CACERTS_FORK="$CACERTS_FORK" \
+  CMP_AOT_TIME_OFF="$AOT_TIME_OFF" \
+  CMP_AOT_TIME_FORK="$AOT_TIME_FORK" \
+  CMP_AOT_SIZE_OFF="$AOT_SIZE_OFF" \
+  CMP_AOT_SIZE_FORK="$AOT_SIZE_FORK" \
+  CMP_ZIP_METHOD="$ZIP_METHOD_FORK" \
+  "$PYTHON_BIN" - <<'PYEOF'
+import os
+import re
+import zipfile
+
+off_home = os.environ["CMP_OFF_HOME"]
+fork_home = os.environ["CMP_FORK_HOME"]
+reports_dir = os.environ["CMP_REPORTS_DIR"]
+
+def scan_tree(root):
+    sizes = {}
+    manifests = {}
+    props = {}
+    release_kv = {}
+    for dirpath, _, filenames in os.walk(root):
+        for fn in filenames:
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, root).replace("\\", "/")
+            try:
+                sizes[rel] = 0 if os.path.islink(full) else os.path.getsize(full)
+            except OSError:
+                sizes[rel] = 0
+            if os.path.islink(full):
+                continue
+            if rel == "release":
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        if "=" in line:
+                            k, v = line.strip().split("=", 1)
+                            release_kv[k] = v.strip('"')
+            elif rel.startswith("lib/svm/macros/") and fn == "native-image.properties":
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    props[rel] = f.read()
+            elif fn.endswith(".jar"):
+                try:
+                    with zipfile.ZipFile(full, "r") as zf:
+                        if "META-INF/MANIFEST.MF" in zf.namelist():
+                            manifests[rel] = zf.read("META-INF/MANIFEST.MF").decode("utf-8", "replace")
+                except Exception:
+                    pass
+    return sizes, release_kv, manifests, props
+
+off_s, off_rel, off_man, off_props = scan_tree(off_home)
+fork_s, fork_rel, fork_man, fork_props = scan_tree(fork_home)
+all_keys = sorted(set(off_s) | set(fork_s))
+
+def parse_source_rev(rel_kv, suite_name):
+    src = rel_kv.get("SOURCE", "")
+    m = re.search(rf"\b{re.escape(suite_name)}:([0-9a-fA-F]+)", src)
+    return m.group(1)[:11] if m else "-"
+
+def sub_version(keys, rel_kv, manifests, props):
+    gver = rel_kv.get("GRAALVM_VERSION", "-")
+    jver = rel_kv.get("JAVA_RUNTIME_VERSION", rel_kv.get("JAVA_VERSION", "-"))
+    found_vers = set()
+    for k in keys:
+        if k in manifests:
+            for line in manifests[k].splitlines():
+                if line.startswith(("Implementation-Version:", "Specification-Version:")):
+                    val = line.split(":", 1)[1].strip()
+                    if val:
+                        found_vers.add(val)
+        if k in props:
+            m = re.search(r"-Dorg\.graalvm\.version\\?=([^\s\\]+)", props[k])
+            if m:
+                found_vers.add(m.group(1))
+    if found_vers:
+        return ", ".join(sorted(found_vers))
+    return gver if gver != "-" else jver
+
+groups = [
+    ("1. libgraal (Compiler Shared Lib)", lambda k: "jvmcicompiler" in os.path.basename(k) and k.startswith(("lib/", "bin/"))),
+    ("2. Graal Compiler (JMODs + processor)", lambda k: k in (
+        "jmods/jdk.graal.compiler.jmod", "jmods/jdk.graal.compiler.management.jmod",
+        "jmods/jdk.graal.compiler.options.jmod", "lib/graal/graal-processor.jar")),
+    ("3. Graal SDK / Collections / Word / NativeImage / WebImage", lambda k: k in (
+        "jmods/org.graalvm.collections.jmod", "jmods/org.graalvm.word.jmod",
+        "jmods/org.graalvm.nativeimage.jmod", "jmods/org.graalvm.nativeimage.libgraal.jmod",
+        "jmods/org.graalvm.extraimage.builder.jmod", "jmods/org.graalvm.extraimage.librarysupport.jmod",
+        "jmods/org.graalvm.nativeimage.enterprise.testrunner.jmod", "jmods/org.graalvm.webimage.api.jmod")),
+    ("4. Enterprise CE Stubs (com.oracle.*.jmod)", lambda k: k.startswith("jmods/com.oracle.")),
+    ("5. Truffle Compiler & SVM Runtime", lambda k: k in (
+        "jmods/org.graalvm.truffle.compiler.jmod", "lib/truffle/truffle-compiler.jar",
+        "lib/truffle/builder/truffle-runtime-svm.jar")),
+    ("6. SubstrateVM Driver & Launchers", lambda k: (
+        os.path.basename(k).startswith("native-image") and k.startswith(("bin/", "lib/svm/bin/"))) or
+        k == "lib/graalvm/svm-driver.jar" or k.startswith("lib/svm/macros/native-image-")),
+    ("7. SubstrateVM Agents & JDWP", lambda k: (
+        ("native-image-agent" in os.path.basename(k) or "native-image-diagnostics-agent" in os.path.basename(k)) and k.startswith(("lib/", "bin/"))) or
+        k in ("lib/graalvm/jvmti-agent-base.jar", "lib/graalvm/svm-agent.jar",
+              "lib/graalvm/svm-diagnostics-agent.jar", "lib/graalvm/svm-jdwp-server.jar") or
+        k.startswith("lib/svm/macros/svmjdwp-")),
+    ("8. SubstrateVM Builder JARs & Helpers", lambda k: (k.startswith("lib/svm/") and k.endswith(".jar")) or k.startswith("lib/svm/builder/lib/")),
+    ("9. SubstrateVM Native C Libraries", lambda k: k.startswith(("lib/svm/clibraries/", "lib/svm/builder/clibraries/", "lib/svm/macros/truffle-svm/"))),
+    ("10. SVM Builder Source (svm.src.zip)", lambda k: k == "lib/svm/builder/svm.src.zip"),
+    ("11. Extra Staging *.src.zip (unexpected)", lambda k: k.endswith(".src.zip") and k != "lib/svm/builder/svm.src.zip"),
+    ("12. JDK lib/src.zip", lambda k: k == "lib/src.zip"),
+    ("13. JDK Base Runtime (modules, classes.jsa, java.base)", lambda k: k in ("lib/modules", "lib/server/classes.jsa", "jmods/java.base.jmod")),
+    ("14. JDK release Metadata File", lambda k: k == "release"),
+    ("15. Remaining OpenJDK Files", lambda k: True),
+]
+
+assigned = set()
+sub_rows = []
+tot_off = tot_fork = 0
+cnt_off = cnt_fork = 0
+
+for name, fn in groups:
+    matched = [k for k in all_keys if k not in assigned and fn(k)]
+    assigned.update(matched)
+    o = sum(off_s.get(k, 0) for k in matched)
+    f = sum(fork_s.get(k, 0) for k in matched)
+    oc = sum(1 for k in matched if k in off_s)
+    fc = sum(1 for k in matched if k in fork_s)
+    tot_off += o
+    tot_fork += f
+    cnt_off += oc
+    cnt_fork += fc
+    if name.startswith(("12.", "13.", "15.")):
+        ov = off_rel.get("JAVA_RUNTIME_VERSION", off_rel.get("JAVA_VERSION", "-"))
+        fv = fork_rel.get("JAVA_RUNTIME_VERSION", fork_rel.get("JAVA_VERSION", "-"))
+    elif name.startswith("11."):
+        ov = "-" if oc == 0 else off_rel.get("GRAALVM_VERSION", "-")
+        fv = "-" if fc == 0 else fork_rel.get("GRAALVM_VERSION", "-")
+    else:
+        ov = sub_version(matched, off_rel, off_man, off_props)
+        fv = sub_version(matched, fork_rel, fork_man, fork_props)
+    delta = f - o
+    pct = ((f - o) * 100.0 / o) if o > 0 else 0.0
+    if oc == 0 and fc > 0:
+        status = f"EXTRA (+{fc} files in fork)"
+    elif fc == 0 and oc > 0:
+        status = f"MISSING (-{oc} files)"
+    elif ov != fv:
+        status = f"VERSION DIFF ({ov} vs {fv})"
+    elif delta == 0:
+        status = "EXACT SIZE MATCH"
+    else:
+        status = f"{pct:+.2f}%"
+    sub_rows.append((name, ov, fv, f"{oc}/{fc}", f"{o:,}", f"{f:,}", f"{delta:+,}", status))
+
+sub_rows.append((
+    "TOTAL EXTRACTED",
+    off_rel.get("GRAALVM_VERSION", "-"),
+    fork_rel.get("GRAALVM_VERSION", "-"),
+    f"{cnt_off}/{cnt_fork}",
+    f"{tot_off:,}",
+    f"{tot_fork:,}",
+    f"{tot_fork - tot_off:+,}",
+    f"{((tot_fork - tot_off) * 100.0 / tot_off) if tot_off else 0.0:+.2f}%",
+))
+
+off_arch_sz = int(os.environ.get("CMP_OFF_SIZE", "0"))
+fork_arch_sz = int(os.environ.get("CMP_FORK_SIZE", "0"))
+arch_delta = fork_arch_sz - off_arch_sz
+arch_pct = ((arch_delta * 100.0 / off_arch_sz) if off_arch_sz > 0 else 0.0)
+sub_rows.append((
+    "COMPRESSED ARCHIVE",
+    off_rel.get("GRAALVM_VERSION", "-"),
+    fork_rel.get("GRAALVM_VERSION", "-"),
+    "1/1",
+    f"{off_arch_sz:,}",
+    f"{fork_arch_sz:,}",
+    f"{arch_delta:+,}",
+    f"{arch_pct:+.2f}%",
+))
+
+# Check JAR manifest and native-image.properties consistency
+man_mismatches = []
+for k in sorted(set(off_man) | set(fork_man)):
+    om = {l.split(":", 1)[0]: l.split(":", 1)[1].strip() for l in off_man.get(k, "").splitlines() if l.startswith(("Implementation-Version:", "Specification-Version:"))}
+    fm = {l.split(":", 1)[0]: l.split(":", 1)[1].strip() for l in fork_man.get(k, "").splitlines() if l.startswith(("Implementation-Version:", "Specification-Version:"))}
+    if om != fm:
+        man_mismatches.append(f"{k} (off={om} vs fork={fm})")
+
+prop_mismatches = []
+for k in sorted(set(off_props) | set(fork_props)):
+    mo = re.search(r"-Dorg\.graalvm\.version\\?=([^\s\\]+)", off_props.get(k, ""))
+    mf = re.search(r"-Dorg\.graalvm\.version\\?=([^\s\\]+)", fork_props.get(k, ""))
+    ov_p = mo.group(1) if mo else "-"
+    fv_p = mf.group(1) if mf else "-"
+    if ov_p != fv_p:
+        prop_mismatches.append(f"{k} ({ov_p} vs {fv_p})")
+
+with open(os.path.join(reports_dir, "extra_checks.env"), "w", encoding="utf-8") as ef:
+    ef.write(f"MAN_MISMATCH_CNT={len(man_mismatches)}\n")
+    ef.write(f"PROP_MISMATCH_CNT={len(prop_mismatches)}\n")
+    ef.write(f"MAN_SAMPLE={man_mismatches[0] if man_mismatches else ''}\n")
+    ef.write(f"PROP_SAMPLE={prop_mismatches[0] if prop_mismatches else ''}\n")
+
+extra_rows = [
+    ("Byte-for-Byte Archive", os.environ["CMP_ARCHIVES_IDENTICAL"], "-", "Normal across builds" if os.environ["CMP_ARCHIVES_IDENTICAL"] == "NO" else "Exact SHA-256"),
+    ("GRAALVM_VERSION (release)", off_rel.get("GRAALVM_VERSION", "-"), fork_rel.get("GRAALVM_VERSION", "-"), "MATCH" if off_rel.get("GRAALVM_VERSION") == fork_rel.get("GRAALVM_VERSION") else "MISMATCH (-dev leak?)"),
+    ("JAVA_RUNTIME_VERSION", off_rel.get("JAVA_RUNTIME_VERSION", "-"), fork_rel.get("JAVA_RUNTIME_VERSION", "-"), "MATCH" if off_rel.get("JAVA_RUNTIME_VERSION") == fork_rel.get("JAVA_RUNTIME_VERSION") else "DIFF"),
+    ("SOURCE Commit (vm suite)", parse_source_rev(off_rel, "vm"), parse_source_rev(fork_rel, "vm"), "Upstream tag vs fork commit"),
+    ("JAR MANIFEST Versions", "All match" if not man_mismatches else f"{len(man_mismatches)} diff", "All match" if not man_mismatches else man_mismatches[0].split(" ")[0], "PASS" if not man_mismatches else f"WARN ({len(man_mismatches)} diffs)"),
+    ("native-image.properties Ver", "All match" if not prop_mismatches else f"{len(prop_mismatches)} diff", "All match" if not prop_mismatches else prop_mismatches[0].split(" ")[0], "PASS" if not prop_mismatches else f"WARN ({len(prop_mismatches)} diffs)"),
+    ("lib/src.zip File Count", os.environ["CMP_OFF_SRC_CNT"], os.environ["CMP_FORK_SRC_CNT"], "MATCH" if os.environ["CMP_OFF_SRC_CNT"] == os.environ["CMP_FORK_SRC_CNT"] else "DIFF (--sources flag)"),
+    ("Security Truststore (cacerts)", f"{int(os.environ['CMP_CACERTS_OFF']):,} B", f"{int(os.environ['CMP_CACERTS_FORK']):,} B", "MATCH" if os.environ["CMP_CACERTS_OFF"] == os.environ["CMP_CACERTS_FORK"] else "CHECK"),
+    ("Max GLIBC / MinOS Target", os.environ["CMP_OFF_GLIBC"], os.environ["CMP_FORK_GLIBC"], "Check target distro compat"),
+    ("Broken Lib Deps (ldd/otool)", "0", os.environ["CMP_LDD_BROKEN"], "PASS" if os.environ["CMP_LDD_BROKEN"] in ("0", "n/a") else "CHECK"),
+    ("Unix Symlinks (Off / Fork)", os.environ["CMP_SYMLINKS_OFF"], os.environ["CMP_SYMLINKS_FORK"], f"Non-exec bin files: {os.environ['CMP_BIN_PERM_BAD']}"),
+    ("Windows ZIP Method", "Deflated (expected)", os.environ["CMP_ZIP_METHOD"], "OK" if os.environ["CMP_ZIP_METHOD"] != "Stored" else "WARN (uncompressed)"),
+    ("AOT Hello Binary Size", f"{os.environ['CMP_AOT_SIZE_OFF']} B", f"{os.environ['CMP_AOT_SIZE_FORK']} B", "Smoke binary parity"),
+    ("AOT Hello Compile Time", os.environ["CMP_AOT_TIME_OFF"], os.environ["CMP_AOT_TIME_FORK"], "Native Image build time"),
+]
+
+print("\n--- GRAAL SUBCOMPONENT VERSION & SIZE COMPARISON ---")
+fmt = "{:<56} | {:<14} | {:<14} | {:<9} | {:>13} | {:>13} | {:>12} | {}"
+print(fmt.format("Subcomponent", "Off Version", "Fork Version", "Off/Fork", "Off Size (B)", "Fork Size (B)", "Delta (B)", "Status / Notes"))
+print("-" * 160)
+for r in sub_rows:
+    print(fmt.format(r[0][:56], r[1][:14], r[2][:14], r[3], r[4], r[5], r[6], r[7]))
+
+print("\n--- ADDITIONAL QUALITY, SECURITY & RUNTIME CHECKS ---")
+efmt = "{:<32} | {:<28} | {:<28} | {}"
+print(efmt.format("Check", "Official", "Fork", "Status / Notes"))
+print("-" * 115)
+for r in extra_rows:
+    print(efmt.format(r[0][:32], r[1][:28], r[2][:28], r[3]))
+
+md_path = os.path.join(reports_dir, "subcomponent_table.md")
+with open(md_path, "w", encoding="utf-8") as mf:
+    mf.write("### Graal Subcomponent Version & Size Comparison\n\n")
+    mf.write("| Subcomponent | Off Version | Fork Version | Files (Off/Fork) | Off Size (B) | Fork Size (B) | Delta (B) | Status / Notes |\n")
+    mf.write("| :--- | :--- | :--- | :---: | ---: | ---: | ---: | :--- |\n")
+    for r in sub_rows:
+        mf.write(f"| {r[0]} | `{r[1]}` | `{r[2]}` | {r[3]} | {r[4]} | {r[5]} | {r[6]} | {r[7]} |\n")
+    mf.write("\n### Additional Quality, Security & Runtime Checks\n\n")
+    mf.write("| Check | Official | Fork | Status / Notes |\n")
+    mf.write("| :--- | :--- | :--- | :--- |\n")
+    for r in extra_rows:
+        mf.write(f"| {r[0]} | `{r[1]}` | `{r[2]}` | {r[3]} |\n")
+PYEOF
+
+  if [ -f "$WORK_DIR/reports/extra_checks.env" ]; then
+    MAN_MISMATCH_CNT=$(grep '^MAN_MISMATCH_CNT=' "$WORK_DIR/reports/extra_checks.env" | cut -d= -f2)
+    PROP_MISMATCH_CNT=$(grep '^PROP_MISMATCH_CNT=' "$WORK_DIR/reports/extra_checks.env" | cut -d= -f2)
+    MAN_SAMPLE=$(grep '^MAN_SAMPLE=' "$WORK_DIR/reports/extra_checks.env" | cut -d= -f2-)
+    PROP_SAMPLE=$(grep '^PROP_SAMPLE=' "$WORK_DIR/reports/extra_checks.env" | cut -d= -f2-)
+    if [ "${MAN_MISMATCH_CNT:-0}" -eq 0 ]; then
+      add_good "All Graal JAR META-INF/MANIFEST.MF versions match official."
+    else
+      add_warning "${MAN_MISMATCH_CNT} Graal JAR(s) have MANIFEST.MF version mismatch (e.g. ${MAN_SAMPLE})."
+    fi
+    if [ "${PROP_MISMATCH_CNT:-0}" -eq 0 ]; then
+      add_good "All native-image.properties -Dorg.graalvm.version entries match official."
+    else
+      add_warning "${PROP_MISMATCH_CNT} native-image.properties file(s) have -Dorg.graalvm.version mismatch (e.g. ${PROP_SAMPLE})."
+    fi
+  fi
+else
+  add_warning "Python 3 not available; skipped subcomponent version/size breakdown table."
 fi
 
 section "11. FINAL COMPARISON REPORT (${PLATFORM})"
@@ -696,6 +1069,10 @@ if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
     fi
     echo "### Good / Passing Checks"
     for item in "${GOOD_ITEMS[@]}"; do echo "- :white_check_mark: $item"; done
+    if [ -f "$WORK_DIR/reports/subcomponent_table.md" ]; then
+      echo ""
+      cat "$WORK_DIR/reports/subcomponent_table.md"
+    fi
   } >> "$GITHUB_STEP_SUMMARY"
 fi
 
