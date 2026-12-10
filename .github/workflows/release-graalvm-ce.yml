@@ -57,6 +57,11 @@ on:
         required: false
         default: false
         type: boolean
+      previous-tag:
+        description: 'Previous tag for changelog diff (leave blank to auto-detect previous graal-* tag)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -484,6 +489,11 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository metadata and tags
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
         with:
@@ -509,10 +519,12 @@ jobs:
       - name: Generate release notes
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           OWNER: ${{ github.repository_owner }}
           SHA: ${{ github.sha }}
           RELEASE_TAG: ${{ inputs.release-tag }}
+          PREVIOUS_TAG_INPUT: ${{ inputs.previous-tag }}
           GRAAL_VERSION: ${{ needs.prepare.outputs.graal-version }}
           GRAAL_DOCS_VER: ${{ needs.prepare.outputs.graal-docs-version }}
           SHORT_TAG: ${{ needs.prepare.outputs.short-tag }}
@@ -523,12 +535,20 @@ jobs:
           IMAGE_PUSHED: ${{ needs.container.outputs.image-pushed }}
         run: |
           python3 - <<'EOF'
+          import ast
+          import glob
+          import json
           import os
+          import re
+          import subprocess
+          import tarfile
+          import zipfile
 
           repo = os.environ["REPO"]
           owner_lower = os.environ["OWNER"].lower()
           sha = os.environ["SHA"]
           release_tag = os.environ["RELEASE_TAG"]
+          prev_tag_input = os.environ.get("PREVIOUS_TAG_INPUT", "").strip()
           graal_version = os.environ["GRAAL_VERSION"]
           docs_ver = os.environ["GRAAL_DOCS_VER"]
           short_tag = os.environ["SHORT_TAG"]
@@ -538,6 +558,83 @@ jobs:
           image_tag = os.environ["IMAGE_TAG"]
           image_pushed = os.environ["IMAGE_PUSHED"] == "true"
 
+          def run_cmd(args):
+              res = subprocess.run(args, capture_output=True, text=True)
+              return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+          def read_built_release_kv():
+              kv = {}
+              for p in sorted(glob.glob("dist/*_bin.tar.gz")):
+                  try:
+                      with tarfile.open(p, "r:gz") as tf:
+                          for m in tf.getmembers():
+                              if m.isfile() and m.name.endswith("/release"):
+                                  txt = tf.extractfile(m).read().decode("utf-8", "replace")
+                                  for line in txt.splitlines():
+                                      if "=" in line:
+                                          k, v = line.split("=", 1)
+                                          kv[k] = v.strip('"')
+                                  return kv
+                  except Exception:
+                      pass
+              for p in sorted(glob.glob("dist/*_bin.zip")):
+                  try:
+                      with zipfile.ZipFile(p, "r") as zf:
+                          for name in zf.namelist():
+                              if name.endswith("/release"):
+                                  txt = zf.read(name).decode("utf-8", "replace")
+                                  for line in txt.splitlines():
+                                      if "=" in line:
+                                          k, v = line.split("=", 1)
+                                          kv[k] = v.strip('"')
+                                  return kv
+                  except Exception:
+                      pass
+              return kv
+
+          def load_suite_libs(path):
+              with open(path, "r", encoding="utf-8") as f:
+                  src = f.read()
+              try:
+                  tree = ast.parse(src, filename=path)
+                  for node in tree.body:
+                      if isinstance(node, ast.Assign) and any(
+                          isinstance(t, ast.Name) and t.id == "suite" for t in node.targets
+                      ):
+                          data = ast.literal_eval(node.value)
+                          return data.get("libraries", {})
+              except Exception:
+                  pass
+              return {}
+
+          def semver_tuple(tag_str):
+              # Extract numeric tuple from tags like graal-25.6.5.1 or graal-25.5.5.0.3
+              cleaned = re.sub(r"^(?:graal|vm)-", "", tag_str)
+              cleaned = cleaned.split("-")[0]
+              nums = re.findall(r"\d+", cleaned)
+              return tuple(int(n) for n in nums) if nums else ()
+
+          def find_previous_tag():
+              if prev_tag_input:
+                  return prev_tag_input
+              cur_ver = semver_tuple(graal_version)
+              _, out, _ = run_cmd(["git", "tag", "--list", "graal-*", "--sort=-v:refname"])
+              for tag in out.splitlines():
+                  tag = tag.strip()
+                  if not tag or tag == release_tag:
+                      continue
+                  # Prefer clean upstream/release tags strictly older than current Graal version
+                  if re.fullmatch(r"graal-\d+(?:\.\d+)+", tag):
+                      tv = semver_tuple(tag)
+                      if tv and cur_ver and tv < cur_ver:
+                          return tag
+              # Fallback: most recent prior tag reachable from HEAD^
+              rc, desc, _ = run_cmd(["git", "describe", "--tags", "--abbrev=0", f"{sha}^"])
+              if rc == 0 and desc and desc != release_tag:
+                  return desc
+              return ""
+
+          # Build download table
           platforms = [
               ("Linux (amd64)", f"{asset_prefix}_linux-x64_bin.tar.gz", "linux"),
               ("Linux (aarch64)", f"{asset_prefix}_linux-aarch64_bin.tar.gz", "linux"),
@@ -547,13 +644,84 @@ jobs:
 
           rows = []
           for label, filename, instr in platforms:
-              if os.path.exists(os.path.join("dist", filename)):
+              fpath = os.path.join("dist", filename)
+              if os.path.exists(fpath):
                   url = f"https://github.com/{repo}/releases/download/{release_tag}/{filename}"
-                  dl_cell = f"[:arrow_down: download]({url})"
+                  mb = os.path.getsize(fpath) / (1024 * 1024)
+                  dl_cell = f"[:arrow_down: download]({url}) ({mb:.1f} MB)"
               else:
                   dl_cell = "_not built_"
               instr_url = f"https://www.graalvm.org/jdk{docs_ver}/docs/getting-started/{instr}/"
               rows.append(f"| {label:<15} | {dl_cell} | [*instructions*]({instr_url}) |")
+
+          # Parse embedded component versions
+          with open("common.json", encoding="utf-8") as f:
+              common_data = json.load(f)
+          mx_version = common_data.get("mx_version", "-")
+          labsjdk_raw = common_data.get("jdks", {}).get("labsjdk-ce-latest", {}).get("version", "-")
+          jdk_part = labsjdk_raw.removeprefix("ce-").split("-jvmci-")[0] if "-jvmci-" in labsjdk_raw else labsjdk_raw
+          jvmci_part = labsjdk_raw.split("-jvmci-")[1] if "-jvmci-" in labsjdk_raw else "-"
+
+          rel_kv = read_built_release_kv()
+          built_jdk_ver = rel_kv.get("JAVA_RUNTIME_VERSION", labsjdk_raw)
+          built_graal_ver = rel_kv.get("GRAALVM_VERSION", graal_version)
+          modules_cnt = len(rel_kv.get("MODULES", "").split()) if rel_kv.get("MODULES") else None
+
+          truffle_libs = load_suite_libs("truffle/mx.truffle/suite.py")
+          sdk_libs = load_suite_libs("sdk/mx.sdk/suite.py")
+
+          def lib_ver(libs, key):
+              entry = libs.get(key, {})
+              if "version" in entry:
+                  return str(entry["version"])
+              if "maven" in entry and "version" in entry["maven"]:
+                  return str(entry["maven"]["version"])
+              return "-"
+
+          comp_rows = [
+              ("OpenJDK / LabsJDK", f"[{jdk_part}](https://github.com/graalvm/labs-openjdk) (`{built_jdk_ver}`)"),
+              ("JVMCI", f"[{jvmci_part}](https://github.com/graalvm/labs-openjdk)"),
+              ("GraalVM Compiler / SDK / SubstrateVM / Truffle", f"[{built_graal_ver}](https://github.com/{repo}/tree/{sha})"),
+              ("mx build tool", f"[{mx_version}](https://github.com/graalvm/mx/releases/tag/{mx_version})"),
+              ("JLine", f"[{lib_ver(sdk_libs, 'JLINE_READER')}](https://github.com/jline/jline3/releases/tag/jline-{lib_ver(sdk_libs, 'JLINE_READER')})"),
+              ("ICU4J", f"[{lib_ver(truffle_libs, 'ICU4J')}](https://github.com/unicode-org/icu)"),
+              ("ANTLR4 Runtime", f"[{lib_ver(truffle_libs, 'ANTLR4')}](https://github.com/antlr/antlr4/releases/tag/{lib_ver(truffle_libs, 'ANTLR4')})"),
+              ("ASM", f"[{lib_ver(truffle_libs, 'ASM_9.8')}](https://asm.ow2.io/)"),
+              ("libffi", f"[{lib_ver(truffle_libs, 'LIBFFI_SOURCES')}](https://github.com/libffi/libffi/releases/tag/v{lib_ver(truffle_libs, 'LIBFFI_SOURCES')})"),
+              ("XZ", f"[{lib_ver(truffle_libs, 'XZ-1.12')}](https://tukaani.org/xz/)"),
+              ("org.json", f"`{lib_ver(truffle_libs, 'JSON')}`"),
+          ]
+          if modules_cnt:
+              comp_rows.append(("Bundled JDK Modules", f"`{modules_cnt}`"))
+          if image_pushed:
+              comp_rows.append(("Container Base Image", "[`oraclelinux:9-slim`](https://hub.docker.com/_/oraclelinux)"))
+
+          # Categorize git commits since previous tag
+          prev_tag = find_previous_tag()
+          dep_items, feat_items, bug_items, other_items = [], [], [], []
+          total_commits = 0
+          if prev_tag:
+              rc, log_out, _ = run_cmd(
+                  ["git", "log", f"{prev_tag}..{sha}", "--no-merges", "--pretty=format:%h\t%s"]
+              )
+              if rc == 0 and log_out:
+                  for line in log_out.splitlines():
+                      if "\t" not in line:
+                          continue
+                      h, subj = line.split("\t", 1)
+                      # Skip internal workflow/script commits cleanly if desired, or classify them
+                      link = f"[`{h}`](https://github.com/{repo}/commit/{h})"
+                      bullet = f"- {subj} ({link})"
+                      low = subj.lower()
+                      total_commits += 1
+                      if re.search(r"\b(update labsjdk|update jvmci|mx_version|bump\b|upgrade\b|dependencies\b|(?:update|bump)\s+\S+\s+import\.?$)", low):
+                          dep_items.append(bullet)
+                      elif any(k in low for k in ("fix", "bug", "regression", "backport", "prevent ", "avoid ", "correct ", "jdk-")):
+                          bug_items.append(bullet)
+                      elif any(k in low for k in ("add ", "support ", "enable ", "implement ", "introduce ", "feature", "allow ")):
+                          feat_items.append(bullet)
+                      else:
+                          other_items.append(bullet)
 
           notes = [
               "GraalVM is an advanced JDK with ahead-of-time Native Image compilation. You can use GraalVM just like any other Java Development Kit in your IDE.",
@@ -589,6 +757,53 @@ jobs:
                       "```",
                   ]
               )
+
+          notes.extend(
+              [
+                  "",
+                  "## Embedded Component Versions",
+                  "",
+                  "| Component | Version |",
+                  "| :--- | :--- |",
+                  *[f"| {k} | {v} |" for k, v in comp_rows],
+              ]
+          )
+
+          if prev_tag:
+              notes.extend(
+                  [
+                      "",
+                      f"## Changes since {prev_tag}:",
+                      "",
+                      f"Showing categorized commits between [`{prev_tag}`](https://github.com/{repo}/tree/{prev_tag}) and [`{sha[:11]}`](https://github.com/{repo}/tree/{sha}) (`{total_commits}` commits). "
+                      f"[Full Changelog](https://github.com/{repo}/compare/{prev_tag}...{sha}).",
+                  ]
+              )
+              MAX_PER_CAT = 35
+              for title, items in (
+                  ("Dependency", dep_items),
+                  ("Feature", feat_items),
+                  ("Bug or Regression", bug_items),
+                  ("Other Changes", other_items),
+              ):
+                  if not items:
+                      continue
+                  notes.extend(["", f"### {title}", ""])
+                  notes.extend(items[:MAX_PER_CAT])
+                  if len(items) > MAX_PER_CAT:
+                      notes.append(f"- _...and {len(items) - MAX_PER_CAT} more (see Full Changelog link above)._")
+
+              # Include GitHub PR-based auto-notes from .github/release.yml if any fork PRs exist
+              api_args = [
+                  "gh", "api", f"repos/{repo}/releases/generate-notes",
+                  "-f", f"tag_name={release_tag}",
+                  "-f", f"target_commitish={sha}",
+                  "-f", f"previous_tag_name={prev_tag}",
+                  "--jq", ".body",
+              ]
+              rc, pr_notes, _ = run_cmd(api_args)
+              if rc == 0 and pr_notes and "## " in pr_notes:
+                  notes.extend(["", "<details>", "<summary>Fork Pull Request Changelog (via .github/release.yml)</summary>", "", pr_notes, "", "</details>"])
 
           with open("release-notes.md", "w", encoding="utf-8") as f:
               f.write("\n".join(notes) + "\n")
