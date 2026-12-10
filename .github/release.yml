@@ -1,0 +1,28 @@
+# GitHub auto-generated release notes configuration for GraalVM CE fork releases.
+changelog:
+  exclude:
+    authors:
+      - web-flow
+  categories:
+    - title: Dependency
+      labels:
+        - dependencies
+        - dependency
+        - jdk-update
+    - title: Feature
+      labels:
+        - enhancement
+        - feature
+    - title: Bug or Regression
+      labels:
+        - bug
+        - regression
+        - backport
+    - title: CI & Workflows
+      labels:
+        - ci
+        - github_actions
+        - workflows
+    - title: Other Changes
+      labels:
+        - "*"
